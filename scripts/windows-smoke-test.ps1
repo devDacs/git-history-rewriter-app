@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $logPath = Join-Path $env:RUNNER_TEMP "$Mode-smoke-test.log"
-$installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\Git History Rewriter'
+$installDirectory = Join-Path $env:RUNNER_TEMP 'GHR-Installer-SmokeTest'
 $markerPath = Join-Path $env:RUNNER_TEMP "$Mode-app-ready.json"
 $temporaryPortable = Join-Path $env:RUNNER_TEMP (Split-Path -Leaf $ArtifactPath)
 $appProcess = $null
@@ -66,30 +66,51 @@ try {
   }
   $artifact = Get-Item -LiteralPath $ArtifactPath
   if ($artifact.Length -lt 1MB) { throw "Release artifact is unexpectedly small: $($artifact.Length) bytes." }
+  Write-Host "Testing $Mode artifact: $($artifact.FullName)"
 
   if ($Mode -eq 'installer') {
     if ($artifact.Name -notmatch 'Setup.*\.exe$') { throw "Expected an NSIS Setup executable, got '$($artifact.Name)'." }
     if (Test-Path -LiteralPath $installDirectory) {
       throw "Expected fresh runner, but installation directory already exists: $installDirectory"
     }
-    $installerProcess = Start-Process -FilePath $artifact.FullName -ArgumentList '/S' -Wait -PassThru
+    Write-Host "Installing to explicit per-user test directory: $installDirectory"
+    $installerProcess = Start-Process -FilePath $artifact.FullName -ArgumentList @('/S', "/D=$installDirectory") -Wait -PassThru
+    Write-Host "Silent NSIS installer exit code: $($installerProcess.ExitCode)"
     if ($installerProcess.ExitCode -ne 0) {
       throw "Silent NSIS installer exited with code $($installerProcess.ExitCode)."
     }
-    $applicationPath = Join-Path $installDirectory 'Git History Rewriter.exe'
-    if (-not (Test-Path -LiteralPath $applicationPath -PathType Leaf)) {
-      throw "Installed executable was not found at the expected per-user path: $applicationPath"
+    $applicationCandidates = @()
+    if (Test-Path -LiteralPath $installDirectory -PathType Container) {
+      $applicationCandidates = @(
+        Get-ChildItem -LiteralPath $installDirectory `
+          -Filter 'Git History Rewriter.exe' `
+          -File `
+          -Recurse `
+          -Depth 3 `
+          -ErrorAction SilentlyContinue
+      )
     }
-    Start-And-VerifyApplication -Path $applicationPath
+    if ($applicationCandidates.Count -ne 1) {
+      if (Test-Path -LiteralPath $installDirectory -PathType Container) {
+        Write-Host 'Installation directory contents:'
+        Get-ChildItem -LiteralPath $installDirectory -Force -Recurse -Depth 3 |
+          Select-Object -ExpandProperty FullName |
+          Write-Host
+      } else {
+        Write-Host "Requested installation directory was not created: $installDirectory"
+      }
+      throw "Expected exactly one installed 'Git History Rewriter.exe' under '$installDirectory'; found $($applicationCandidates.Count)."
+    }
+    Start-And-VerifyApplication -Path $applicationCandidates[0].FullName
   } else {
     if ($artifact.Name -notmatch 'Portable.*\.exe$') { throw "Expected a Portable executable, got '$($artifact.Name)'." }
     if (Test-Path -LiteralPath $installDirectory) {
-      throw "Expected fresh runner, but normal installation directory already exists: $installDirectory"
+      throw "Expected fresh runner, but installer smoke-test directory already exists: $installDirectory"
     }
     Copy-Item -LiteralPath $artifact.FullName -Destination $temporaryPortable -Force
     Start-And-VerifyApplication -Path $temporaryPortable
     if (Test-Path -LiteralPath $installDirectory) {
-      throw "Portable launch unexpectedly created a normal installation at $installDirectory"
+      throw "Portable launch unexpectedly created an installer smoke-test directory at $installDirectory"
     }
   }
 

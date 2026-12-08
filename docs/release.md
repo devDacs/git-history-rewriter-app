@@ -83,7 +83,7 @@ If building or testing fails, no release is published. Preserve and inspect the 
 
 ## Troubleshooting
 
-- Installer test: inspect the per-user installation under `%LOCALAPPDATA%\Programs\Git History Rewriter\` and the installer-test logs.
+- Installer test: inspect the per-user test installation under the runner temp directory and the installer-test logs.
 - Portable test: inspect the portable-test logs and confirm that no normal installation directory was created.
 - Missing Git test dependency: install `git-filter-repo` for local integration tests.
 - Main ancestry failure: merge the release commit into `main` before tagging; do not force-move a release tag.
