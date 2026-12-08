@@ -18,7 +18,7 @@ let mainWindow: BrowserWindow | null = null;
 let migrationAbort: AbortController | undefined;
 
 function createWindow() {
-  mainWindow = new BrowserWindow({
+  const window = new BrowserWindow({
     width: 1180,
     height: 760,
     minWidth: 920,
@@ -30,16 +30,29 @@ function createWindow() {
       sandbox: true,
     },
   });
-  if (!app.isPackaged) {
-    void mainWindow.loadURL("http://localhost:5173");
-  } else {
-    void mainWindow.loadFile(path.join(__dirname, "../../renderer/index.html"));
+  mainWindow = window;
+  const readinessFile = process.env.GHR_SMOKE_TEST_READY_FILE;
+  if (readinessFile) {
+    window.webContents.once("did-finish-load", () => {
+      void fs.promises.writeFile(
+        readinessFile,
+        JSON.stringify({ status: "ready", url: window.webContents.getURL() }),
+        { flag: "wx" },
+      ).catch((error: unknown) => {
+        console.error("Could not write smoke-test readiness marker.", error);
+      });
+    });
   }
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  if (!app.isPackaged) {
+    void window.loadURL("http://localhost:5173");
+  } else {
+    void window.loadFile(path.join(__dirname, "../../renderer/index.html"));
+  }
+  window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//u.test(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
-  mainWindow.on("closed", () => { mainWindow = null; });
+  window.on("closed", () => { mainWindow = null; });
 }
 
 app.whenReady().then(createWindow);

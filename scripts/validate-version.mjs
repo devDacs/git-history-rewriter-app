@@ -16,22 +16,27 @@ const semver =
 function parseSemver(tag) {
   const match = semver.exec(tag);
   if (!match) return null;
-  const [major, minor, patch] = tag.slice(1).split("-")[0].split("+")[0].split(".").map(Number);
+  const [major, minor, patch] = tag.slice(1).split("-")[0].split("+")[0].split(".").map(BigInt);
   const prerelease = match[4]?.split(".") ?? [];
   return { tag, major, minor, patch, prerelease };
+}
+
+function compareNumericStrings(a, b) {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
 }
 
 function compareIdentifiers(a, b) {
   const aNumeric = /^\d+$/u.test(a);
   const bNumeric = /^\d+$/u.test(b);
-  if (aNumeric && bNumeric) return Number(a) - Number(b);
+  if (aNumeric && bNumeric) return compareNumericStrings(a, b);
   if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
-  return a.localeCompare(b);
+  return a === b ? 0 : a < b ? -1 : 1;
 }
 
 function compareSemver(a, b) {
   for (const key of ["major", "minor", "patch"]) {
-    if (a[key] !== b[key]) return a[key] - b[key];
+    if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
   }
   if (!a.prerelease.length && !b.prerelease.length) return 0;
   if (!a.prerelease.length) return 1;
@@ -46,6 +51,17 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function latestUnambiguous(candidates, kind) {
+  const sorted = [...candidates].sort(compareSemver);
+  const latest = sorted.at(-1);
+  if (!latest) return null;
+  const tied = sorted.filter((candidate) => compareSemver(candidate, latest) === 0);
+  if (new Set(tied.map((candidate) => candidate.tag)).size > 1) {
+    fail(`Ambiguous ${kind} release history: ${tied.map((candidate) => candidate.tag).join(", ")} have equal SemVer precedence.`);
+  }
+  return latest;
+}
+
 const tagArg = process.argv.find((arg) => arg.startsWith("--tag="))?.slice("--tag=".length);
 const tag = tagArg || process.env.RELEASE_TAG;
 if (!tag) fail("A release tag is required.");
@@ -55,8 +71,14 @@ if (!current) fail(`Invalid release tag '${tag}'. Expected vMAJOR.MINOR.PATCH wi
 
 const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
 const packageTag = `v${packageJson.version}`;
-if (tag.replace(/\+[0-9A-Za-z.-]+$/u, "") !== packageTag.replace(/\+[0-9A-Za-z.-]+$/u, "")) {
+if (tag !== packageTag) {
   fail(`Tag/package version mismatch: '${tag}' does not match package.json version '${packageJson.version}'.`);
+}
+
+const lockJson = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+const lockVersion = lockJson.packages?.[""]?.version ?? lockJson.version;
+if (lockVersion !== packageJson.version) {
+  fail(`package-lock.json version '${lockVersion ?? "(missing)"}' does not match package.json version '${packageJson.version}'.`);
 }
 
 let tagCommit;
@@ -84,27 +106,35 @@ try {
   fail(`Tag '${tag}' points to commit ${tagCommit}, which is not reachable from main.`);
 }
 
-const tags = git(["tag", "--list"])
+const tags = git(["tag", "--merged", mainRef, "--list"])
   .split(/\r?\n/u)
   .filter(Boolean)
   .map(parseSemver)
   .filter(Boolean);
+const equalPrecedenceTags = tags.filter((candidate) =>
+  candidate.tag !== tag && compareSemver(candidate, current) === 0);
+if (equalPrecedenceTags.length) {
+  fail(`Tag '${tag}' has equal SemVer precedence with existing tag(s): ${equalPrecedenceTags.map((candidate) => candidate.tag).join(", ")}.`);
+}
 
 let previous = null;
 if (current.prerelease.length) {
-  previous = tags
+  const sameLinePrereleases = tags
     .filter((candidate) => candidate.prerelease.length &&
       candidate.major === current.major &&
       candidate.minor === current.minor &&
       candidate.patch === current.patch &&
-      compareSemver(candidate, current) < 0)
-    .sort(compareSemver)
-    .at(-1) ?? null;
+      compareSemver(candidate, current) < 0);
+  previous = latestUnambiguous(sameLinePrereleases, "prerelease") ??
+    latestUnambiguous(
+      tags.filter((candidate) => !candidate.prerelease.length && compareSemver(candidate, current) < 0),
+      "stable",
+    );
 } else {
-  previous = tags
-    .filter((candidate) => !candidate.prerelease.length && compareSemver(candidate, current) < 0)
-    .sort(compareSemver)
-    .at(-1) ?? null;
+  previous = latestUnambiguous(
+    tags.filter((candidate) => !candidate.prerelease.length && compareSemver(candidate, current) < 0),
+    "stable",
+  );
 }
 
 const prerelease = current.prerelease.length > 0;
@@ -115,6 +145,7 @@ const outputs = {
   previous_tag: previous?.tag ?? "",
   is_prerelease: String(prerelease),
   is_initial: String(previous === null),
+  branch: "main",
 };
 
 for (const [key, value] of Object.entries(outputs)) {

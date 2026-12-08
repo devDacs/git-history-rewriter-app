@@ -5,9 +5,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { publishRelease } from "./release-publisher.mjs";
 
 function run(command, args, options = {}) {
   return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
+}
+
+function writeLockfile(root, version) {
+  fs.writeFileSync(path.join(root, "package-lock.json"), JSON.stringify({
+    name: "fixture",
+    version,
+    lockfileVersion: 3,
+    requires: true,
+    packages: { "": { name: "fixture", version } },
+  }));
 }
 
 function createMetadataFixture(context, {
@@ -57,6 +68,10 @@ function runMetadata(root, release, {
     "--run-id=123",
     "--run-attempt=1",
     "--timestamp=2026-01-02T03:04:05.000Z",
+    "--node-version=v24.22.0",
+    "--platform=win32",
+    "--architecture=x64",
+    "--branch=main",
   ];
   if (includeNpmVersion) args.push(`--npm-version=${npmVersion}`);
   return spawnSync(process.execPath, args, {
@@ -64,6 +79,131 @@ function runMetadata(root, release, {
     encoding: "utf8",
     env: { ...process.env, PATH: pathValue },
   });
+}
+
+function createPublishFixture(context, {
+  tag = "v0.2.0",
+  commit = "a".repeat(40),
+} = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-publish-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sourceDirectory = path.join(root, "source");
+  fs.mkdirSync(sourceDirectory);
+  const directory = path.join(root, "public");
+  fs.mkdirSync(directory);
+  const version = tag.slice(1);
+  const dependencies = { electron: "^39.2.3", "electron-builder": "^26.0.12" };
+  fs.writeFileSync(path.join(sourceDirectory, "package.json"), JSON.stringify({
+    version,
+    build: { productName: "Git History Rewriter" },
+    devDependencies: dependencies,
+  }));
+  const lockBytes = Buffer.from(JSON.stringify({
+    version,
+    lockfileVersion: 3,
+    packages: {
+      "": { version, devDependencies: dependencies },
+      "node_modules/electron": { version: "39.8.10" },
+      "node_modules/electron-builder": { version: "26.18.0" },
+    },
+  }));
+  fs.writeFileSync(path.join(sourceDirectory, "package-lock.json"), lockBytes);
+  const binaryFiles = [
+    [`Git History Rewriter-Setup-${version}.exe`, Buffer.from("installer bytes")],
+    [`Git History Rewriter-Portable-${version}.exe`, Buffer.from("portable bytes")],
+  ];
+  for (const [name, bytes] of binaryFiles) fs.writeFileSync(path.join(directory, name), bytes);
+  const sumLines = binaryFiles
+    .map(([name, bytes]) => `${crypto.createHash("sha256").update(bytes).digest("hex")}  ${name}`)
+    .sort((a, b) => a.localeCompare(b));
+  fs.writeFileSync(path.join(directory, "SHA256SUMS.txt"), `${sumLines.join("\n")}\n`);
+  const artifacts = [...binaryFiles.map(([name]) => name), "SHA256SUMS.txt"];
+  const sha256 = Object.fromEntries(artifacts.map((name) => [
+    name,
+    crypto.createHash("sha256").update(fs.readFileSync(path.join(directory, name))).digest("hex"),
+  ]));
+  const artifactSizes = Object.fromEntries(artifacts.map((name) => [
+    name,
+    fs.statSync(path.join(directory, name)).size,
+  ]));
+  fs.writeFileSync(path.join(directory, "build-metadata.json"), JSON.stringify({
+    applicationName: "Git History Rewriter",
+    applicationVersion: version,
+    gitTag: tag,
+    commitSha: commit,
+    branch: "main",
+    platform: "win32",
+    architecture: "x64",
+    nodeVersion: "v24.0.0",
+    npmVersion: "11.0.0",
+    packageManager: "npm",
+    lockfile: {
+      name: "package-lock.json",
+      sha256: crypto.createHash("sha256").update(lockBytes).digest("hex"),
+    },
+    electronBuilderVersion: "26.18.0",
+    electronVersion: "39.8.10",
+    githubWorkflowRunId: "123",
+    githubWorkflowRunAttempt: "1",
+    buildTimestampUtc: "2026-01-02T03:04:05.000Z",
+    artifacts,
+    artifactSizes,
+    sha256,
+  }, null, 2));
+  return {
+    directory,
+    sourceDirectory,
+    commit,
+    tag,
+    notes: "Release fixture notes\n",
+    binaries: binaryFiles,
+  };
+}
+
+class FakeReleaseApi {
+  constructor({ commit, release = null, latest = null, assets = [], setLatestOnPublish = true }) {
+    this.commit = commit;
+    this.release = release;
+    this.latest = latest;
+    this.assets = assets;
+    this.nextAssetId = 100;
+    this.updates = 0;
+    this.deletes = 0;
+    this.uploads = 0;
+    this.setLatestOnPublish = setLatestOnPublish;
+  }
+
+  async resolveTagCommit() { return this.commit; }
+  async getReleaseByTag() { return this.release; }
+  async getLatestRelease() { return this.latest; }
+  async createRelease(_repository, data) {
+    this.release = { id: 1, html_url: "https://example.test/release", ...data };
+    this.assets = [];
+    return this.release;
+  }
+  async updateRelease(_repository, _id, data) {
+    this.updates += 1;
+    Object.assign(this.release, data);
+    if (data.draft === false && data.make_latest === "true" && this.setLatestOnPublish) this.latest = this.release;
+    return this.release;
+  }
+  async listAssets() { return this.assets; }
+  async readAsset(asset) { return asset.bytes; }
+  async deleteAsset(_repository, id) {
+    this.deletes += 1;
+    this.assets = this.assets.filter((asset) => asset.id !== id);
+  }
+  async uploadAsset(_release, file) {
+    this.uploads += 1;
+    const bytes = fs.readFileSync(file.path);
+    this.assets.push({
+      id: this.nextAssetId++,
+      name: file.name,
+      size: bytes.length,
+      state: "uploaded",
+      bytes,
+    });
+  }
 }
 
 test("checksum script hashes exactly the two public executable formats", (context) => {
@@ -89,11 +229,13 @@ test("metadata works without npm in PATH and preserves exact dependency versions
   assert.equal(metadata.electronBuilderVersion, "26.18.0");
   assert.equal(metadata.electronVersion, "39.8.10");
   assert.equal(metadata.npmVersion, "11.6.2");
+  assert.equal(metadata.nodeVersion, "v24.22.0");
   const lock = fs.readFileSync(path.join(root, "package-lock.json"));
   assert.equal(metadata.lockfile.sha256, crypto.createHash("sha256").update(lock).digest("hex"));
   for (const artifact of ["App-Setup.exe", "App-Portable.exe"]) {
     const bytes = fs.readFileSync(path.join(release, artifact));
     assert.equal(metadata.sha256[artifact], crypto.createHash("sha256").update(bytes).digest("hex"));
+    assert.equal(metadata.artifactSizes[artifact], bytes.length);
   }
   for (const field of [
     "applicationName", "applicationVersion", "gitTag", "commitSha", "branch",
@@ -148,6 +290,269 @@ test("metadata fails clearly when a lockfile version conflicts with the declared
   assert.match(result.stderr, /electron lockfile version '39\.8\.10' does not satisfy package\.json declaration '\^40\.0\.0'/u);
 });
 
+test("publishes validated assets and safely no-ops when the same release is already published", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const first = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(first.status, "published");
+  assert.equal(api.release.draft, false);
+  assert.equal(api.release.prerelease, false);
+  assert.equal(api.assets.length, 4);
+  assert.equal(api.latest.tag_name, fixture.tag);
+  const updateCount = api.updates;
+
+  const repeat = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(repeat.status, "already-published");
+  assert.equal(api.updates, updateCount);
+});
+
+test("already-published release verification does not require byte-for-byte reproducible rebuilds", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const options = {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  };
+  await publishRelease(api, options);
+  const updateCount = api.updates;
+
+  const metadataPath = path.join(fixture.directory, "build-metadata.json");
+  const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+  const binaryNames = metadata.artifacts.filter((name) => name.endsWith(".exe"));
+  for (const name of binaryNames) {
+    fs.writeFileSync(path.join(fixture.directory, name), `rebuilt bytes for ${name}`);
+  }
+  const checksumLines = binaryNames
+    .map((name) => {
+      const bytes = fs.readFileSync(path.join(fixture.directory, name));
+      const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+      metadata.sha256[name] = sha256;
+      metadata.artifactSizes[name] = bytes.length;
+      return `${sha256}  ${name}`;
+    })
+    .sort((a, b) => a.localeCompare(b));
+  fs.writeFileSync(path.join(fixture.directory, "SHA256SUMS.txt"), `${checksumLines.join("\n")}\n`);
+  const checksumBytes = fs.readFileSync(path.join(fixture.directory, "SHA256SUMS.txt"));
+  metadata.sha256["SHA256SUMS.txt"] = crypto.createHash("sha256").update(checksumBytes).digest("hex");
+  metadata.artifactSizes["SHA256SUMS.txt"] = checksumBytes.length;
+  fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2));
+
+  const result = await publishRelease(api, options);
+  assert.equal(result.status, "already-published");
+  assert.equal(api.updates, updateCount);
+});
+
+test("repairs only invalid/missing draft assets while preserving valid assets", async (context) => {
+  const fixture = createPublishFixture(context);
+  const installerPath = path.join(fixture.directory, fixture.binaries[0][0]);
+  const installerBytes = fs.readFileSync(installerPath);
+  const goodAsset = {
+    id: 1,
+    name: path.basename(installerPath),
+    size: installerBytes.length,
+    state: "uploaded",
+    bytes: installerBytes,
+  };
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    release: {
+      id: 1,
+      html_url: "https://example.test/release",
+      tag_name: fixture.tag,
+      name: fixture.tag,
+      body: "old draft notes",
+      draft: true,
+      prerelease: false,
+    },
+    assets: [
+      goodAsset,
+      { id: 2, name: fixture.binaries[1][0], size: 5, state: "uploaded", bytes: Buffer.from("stale") },
+      { id: 3, name: "obsolete.zip", size: 3, state: "uploaded", bytes: Buffer.from("old") },
+    ],
+  });
+
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  assert.ok(api.assets.some((asset) => asset.id === goodAsset.id), "valid installer asset should be preserved");
+  assert.ok(!api.assets.some((asset) => asset.name === "obsolete.zip"), "unexpected stale asset should be removed");
+  assert.equal(api.assets.length, 4);
+  assert.equal(api.uploads, 3);
+  assert.equal(api.deletes, 2);
+});
+
+test("published asset mismatch fails without modifying the published release", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  const published = api.release;
+  const validAsset = api.assets.find((asset) => asset.name.endsWith(`-Setup-${fixture.tag.slice(1)}.exe`));
+  validAsset.bytes = Buffer.alloc(validAsset.size, 0x78);
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /Published metadata SHA-256 mismatch/u,
+  );
+  assert.equal(api.release, published);
+  assert.equal(api.updates, 1);
+  assert.equal(api.deletes, 0);
+});
+
+test("refuses to recover a draft whose prerelease classification conflicts", async (context) => {
+  const fixture = createPublishFixture(context, { tag: "v0.2.0-rc.1" });
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    release: {
+      id: 1, tag_name: fixture.tag, name: fixture.tag, body: fixture.notes,
+      draft: true, prerelease: false, html_url: "https://example.test/release",
+    },
+  });
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /prerelease classification conflicts/u,
+  );
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+});
+
+test("refuses to publish metadata whose lockfile hash does not match the release source", async (context) => {
+  const fixture = createPublishFixture(context);
+  fs.appendFileSync(path.join(fixture.sourceDirectory, "package-lock.json"), " ");
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /lockfile SHA-256 does not match the release source/u,
+  );
+  assert.equal(api.release, null);
+});
+
+test("refuses to publish an older stable release over a newer latest release", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    latest: { tag_name: "v0.3.0", prerelease: false },
+  });
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /already has v0\.3\.0 as the latest stable release/u,
+  );
+  assert.equal(api.release, null);
+});
+
+test("fails if a newly published stable release does not become latest", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    latest: { tag_name: "v0.1.0", prerelease: false },
+    setLatestOnPublish: false,
+  });
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /newer than GitHub's latest release/u,
+  );
+  assert.equal(api.release.draft, false);
+  assert.equal(api.latest.tag_name, "v0.1.0");
+});
+
+test("publishes prereleases without changing the latest stable release", async (context) => {
+  const fixture = createPublishFixture(context, { tag: "v0.2.0-rc.1" });
+  const latestStable = { tag_name: "v0.1.0", prerelease: false };
+  const api = new FakeReleaseApi({ commit: fixture.commit, latest: latestStable });
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  assert.equal(api.release.prerelease, true);
+  assert.equal(api.latest, latestStable);
+});
+
+test("stable SemVer build metadata with hyphens is not classified as a prerelease", async (context) => {
+  const fixture = createPublishFixture(context, { tag: "v0.2.0+build-id" });
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  assert.equal(api.release.prerelease, false);
+  assert.equal(api.latest.tag_name, fixture.tag);
+});
+
 test("release notes categorize conventional commits without inventing ambiguous changes", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-notes-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -182,18 +587,33 @@ test("SemVer validation selects stable and prerelease comparison tags", (context
     name: "fixture",
     version: "0.1.0",
   }));
+  writeLockfile(root, "0.1.0");
   fs.writeFileSync(path.join(root, "README.md"), "initial");
   run("git", ["add", "."], { cwd: root });
   run("git", ["commit", "-m", "initial"], { cwd: root });
   run("git", ["tag", "v0.1.0"], { cwd: root });
+
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
+    name: "fixture",
+    version: "0.2.0-alpha.1",
+  }));
+  writeLockfile(root, "0.2.0-alpha.1");
+  run("git", ["add", "package.json", "package-lock.json"], { cwd: root });
+  run("git", ["commit", "-m", "prepare alpha"], { cwd: root });
   run("git", ["tag", "v0.2.0-alpha.1"], { cwd: root });
 
-  const beta = JSON.parse(JSON.stringify({}));
+  const alphaOutput = run(process.execPath, [script, "--tag=v0.2.0-alpha.1"], {
+    cwd: root,
+    env: { ...process.env, GITHUB_OUTPUT: path.join(root, "alpha-output.txt") },
+  });
+  assert.match(alphaOutput, /previous_tag=v0\.1\.0/u);
+
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
     name: "fixture",
     version: "0.2.0-beta.1",
   }));
-  run("git", ["add", "package.json"], { cwd: root });
+  writeLockfile(root, "0.2.0-beta.1");
+  run("git", ["add", "package.json", "package-lock.json"], { cwd: root });
   run("git", ["commit", "-m", "prepare beta"], { cwd: root });
   run("git", ["tag", "v0.2.0-beta.1"], { cwd: root });
 
@@ -223,5 +643,28 @@ test("SemVer validation rejects package/tag mismatches", (context) => {
     assert.fail("Mismatch unexpectedly passed");
   } catch (error) {
     assert.match(String(error.stderr || error.message), /Tag\/package version mismatch/u);
+  }
+});
+
+test("SemVer validation rejects existing tags with equal precedence", (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-ambiguous-version-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(process.cwd(), "scripts/validate-version.mjs");
+  run("git", ["init", "-b", "main"], { cwd: root });
+  run("git", ["config", "user.name", "Release Test"], { cwd: root });
+  run("git", ["config", "user.email", "release@example.com"], { cwd: root });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0+build.2" }));
+  writeLockfile(root, "1.0.0+build.2");
+  fs.writeFileSync(path.join(root, "README.md"), "initial");
+  run("git", ["add", "."], { cwd: root });
+  run("git", ["commit", "-m", "initial"], { cwd: root });
+  run("git", ["tag", "v1.0.0+build.1"], { cwd: root });
+  run("git", ["tag", "v1.0.0+build.2"], { cwd: root });
+
+  try {
+    run(process.execPath, [script, "--tag=v1.0.0+build.2"], { cwd: root });
+    assert.fail("Ambiguous tag precedence unexpectedly passed");
+  } catch (error) {
+    assert.match(String(error.stderr || error.message), /equal SemVer precedence/u);
   }
 });

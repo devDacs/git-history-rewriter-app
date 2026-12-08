@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -31,49 +31,18 @@ jobs:
       previous_tag: ${{ steps.validate.outputs.previous_tag }}
       is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
       is_initial: ${{ steps.validate.outputs.is_initial }}
+      branch: ${{ steps.validate.outputs.branch }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
-      - name: Resolve requested tag
-        id: request
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if [[ ! "$TAG" =~ ^v ]]; then
-            echo "::error::The release tag must start with v."
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
 
       - name: Validate version and Git ancestry
         id: validate
         env:
-          RELEASE_TAG: ${{ steps.request.outputs.tag }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: node scripts/validate-version.mjs
-
-      - name: Detect existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.validate.outputs.tag }}
-        shell: bash
-        run: |
-          set -e
-          if gh release view "$TAG" --json isDraft,publishedAt >/tmp/release.json 2>/dev/null; then
-            if [[ "$(jq -r '.isDraft' /tmp/release.json)" != "true" ]]; then
-              echo "::error::A published GitHub release already exists for $TAG. Never modify published releases."
-              exit 1
-            fi
-            echo "A safe recovery draft already exists for $TAG."
-          else
-            echo "No existing release found for $TAG."
-          fi
 
   analyze:
     name: Generate release notes
@@ -81,8 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.commit }}
@@ -91,14 +61,16 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.previous_tag }}
         run: |
           node scripts/generate-release-notes.mjs \
-            --tag=${{ needs.prepare.outputs.tag }} \
-            --previous=${{ needs.prepare.outputs.previous_tag }}
+            --tag="$RELEASE_TAG" \
+            --previous="$PREVIOUS_TAG"
           test -s release-notes.md
 
       - name: Upload release notes
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-notes
           path: release-notes.md
@@ -112,29 +84,41 @@ jobs:
     permissions:
       contents: read
     outputs:
-      npm_version: ${{ steps.npm-version.outputs.version }}
+      npm_version: ${{ steps.build-context.outputs.npm_version }}
+      node_version: ${{ steps.build-context.outputs.node_version }}
+      platform: ${{ steps.build-context.outputs.platform }}
+      architecture: ${{ steps.build-context.outputs.architecture }}
+      build_timestamp: ${{ steps.build-context.outputs.build_timestamp }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.commit }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
 
-      - name: Get npm version
-        id: npm-version
+      - name: Capture build environment
+        id: build-context
         shell: pwsh
         run: |
-          $version = npm --version
-          if ($LASTEXITCODE -ne 0 -or -not $version) {
+          $npmVersion = npm --version
+          if ($LASTEXITCODE -ne 0 -or -not $npmVersion) {
             throw 'Could not determine npm version.'
           }
-          "version=$version" >> $env:GITHUB_OUTPUT
+          $nodeVersion = node -p 'process.version'
+          $platform = node -p 'process.platform'
+          $architecture = node -p 'process.arch'
+          $timestamp = node -p 'new Date().toISOString()'
+          "npm_version=$npmVersion" >> $env:GITHUB_OUTPUT
+          "node_version=$nodeVersion" >> $env:GITHUB_OUTPUT
+          "platform=$platform" >> $env:GITHUB_OUTPUT
+          "architecture=$architecture" >> $env:GITHUB_OUTPUT
+          "build_timestamp=$timestamp" >> $env:GITHUB_OUTPUT
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -187,7 +171,7 @@ jobs:
           if (-not $portable -or -not $installer) { throw "Could not identify installer and portable candidates independently." }
 
       - name: Upload public build candidates
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: public-build-candidates
           path: |
@@ -197,8 +181,8 @@ jobs:
           if-no-files-found: error
 
       - name: Upload build diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: build-diagnostics
           path: |
@@ -207,14 +191,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Upload failed build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-build-diagnostics
+          path: |
+            release/builder-debug.yml
+            release/builder-effective-config.yaml
+          if-no-files-found: warn
+          retention-days: 30
+
   test-installer:
     name: Validate NSIS installation
-    needs: build
+    needs: [prepare, build]
     runs-on: windows-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: public-build-candidates
           path: public
@@ -224,41 +223,29 @@ jobs:
         run: |
           $installer = Get-ChildItem public -Filter '*Setup*.exe' | Select-Object -First 1
           if (-not $installer) { throw "NSIS installer not found in transferred artifact." }
-          $installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\Git History Rewriter'
-          $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$installDirectory") -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "NSIS installer exited with code $($process.ExitCode)." }
-          $app = Join-Path $installDirectory 'Git History Rewriter.exe'
-          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { throw "Installed executable not found at $app." }
-          $appProcess = Start-Process -FilePath $app -PassThru
-          Start-Sleep -Seconds 10
-          if ($appProcess.HasExited) { throw "Installed application exited during startup with code $($appProcess.ExitCode)." }
-          Write-Host "Installed application smoke test passed: $app"
-          if (-not $appProcess.CloseMainWindow()) { Stop-Process -Id $appProcess.Id -Force } elseif (-not $appProcess.WaitForExit(5000)) { Stop-Process -Id $appProcess.Id -Force }
-
-          $uninstall = Get-ChildItem $installDirectory -Filter 'Uninstall *.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($uninstall) {
-            Start-Process -FilePath $uninstall.FullName -ArgumentList '/S' -Wait -PassThru | Out-Null
-          }
-          Remove-Item -LiteralPath $installDirectory -Recurse -Force -ErrorAction SilentlyContinue
+          ./scripts/windows-smoke-test.ps1 -Mode installer -ArtifactPath $installer.FullName
 
       - name: Upload installer logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-test-logs
-          path: |
-            public/*.exe
+          path: ${{ runner.temp }}/installer-smoke-test.log
           if-no-files-found: warn
           retention-days: 30
 
   test-portable:
     name: Validate portable executable
-    needs: build
+    needs: [prepare, build]
     runs-on: windows-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: public-build-candidates
           path: public
@@ -268,22 +255,14 @@ jobs:
         run: |
           $portable = Get-ChildItem public -Filter '*Portable*.exe' | Select-Object -First 1
           if (-not $portable) { throw "Portable executable not found in transferred artifact." }
-          if ($portable.Length -lt 1MB) { throw "Portable executable is unexpectedly small." }
-          $copy = Join-Path $env:RUNNER_TEMP $portable.Name
-          Copy-Item -LiteralPath $portable.FullName -Destination $copy
-          $appProcess = Start-Process -FilePath $copy -PassThru
-          Start-Sleep -Seconds 10
-          if ($appProcess.HasExited) { throw "Portable application exited during startup with code $($appProcess.ExitCode)." }
-          Write-Host "Portable application smoke test passed: $copy"
-          if (-not $appProcess.CloseMainWindow()) { Stop-Process -Id $appProcess.Id -Force } elseif (-not $appProcess.WaitForExit(5000)) { Stop-Process -Id $appProcess.Id -Force }
-          Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+          ./scripts/windows-smoke-test.ps1 -Mode portable -ArtifactPath $portable.FullName
 
       - name: Upload portable logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: portable-test-logs
-          path: public/*.exe
+          path: ${{ runner.temp }}/portable-smoke-test.log
           if-no-files-found: warn
           retention-days: 30
 
@@ -294,17 +273,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.commit }}
 
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: public-build-candidates
           path: release
 
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: release-notes
           path: notes
@@ -315,14 +294,26 @@ jobs:
       - name: Generate build metadata
         env:
           NPM_VERSION: ${{ needs.build.outputs.npm_version }}
+          NODE_VERSION: ${{ needs.build.outputs.node_version }}
+          PLATFORM: ${{ needs.build.outputs.platform }}
+          ARCHITECTURE: ${{ needs.build.outputs.architecture }}
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build_timestamp }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit }}
         run: |
           node scripts/generate-metadata.mjs \
             --directory=release \
-            --tag=${{ needs.prepare.outputs.tag }} \
-            --commit=${{ needs.prepare.outputs.commit }} \
+            --tag="$RELEASE_TAG" \
+            --commit="$COMMIT_SHA" \
             --run-id=${{ github.run_id }} \
             --run-attempt=${{ github.run_attempt }} \
-            --npm-version="$NPM_VERSION"
+            --npm-version="$NPM_VERSION" \
+            --node-version="$NODE_VERSION" \
+            --platform="$PLATFORM" \
+            --architecture="$ARCHITECTURE" \
+            --branch="$BRANCH" \
+            --timestamp="$BUILD_TIMESTAMP"
 
       - name: Verify artifact integrity
         shell: bash
@@ -337,7 +328,7 @@ jobs:
           COMMIT: ${{ needs.prepare.outputs.commit }}
 
       - name: Upload verified public release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-public-assets
           path: |
@@ -348,8 +339,8 @@ jobs:
           if-no-files-found: error
 
       - name: Upload final diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: final-release-diagnostics
           path: |
@@ -357,61 +348,92 @@ jobs:
             release/build-metadata.json
             notes/release-notes.md
           if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload failed final diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-final-release-diagnostics
+          path: |
+            release/SHA256SUMS.txt
+            release/build-metadata.json
+            notes/release-notes.md
+          if-no-files-found: warn
           retention-days: 30
 
-  publish-draft:
-    name: Create or recover GitHub draft release
-    needs: [prepare, finalize-artifacts]
+  publish-release:
+    name: Publish or safely recover GitHub release
+    needs: [prepare, analyze, build, test-installer, test-portable, finalize-artifacts]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      status: ${{ steps.publish.outputs.status }}
     steps:
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: verified-public-assets
           path: public
 
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: release-notes
           path: notes
 
-      - name: Publish draft only after final validation
+      - name: Publish after all validation gates pass
+        id: publish
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
-          REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -e
-          test -f "public/SHA256SUMS.txt"
-          test -f "public/build-metadata.json"
-          test -f "notes/release-notes.md"
-          (cd public && sha256sum -c SHA256SUMS.txt)
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_ASSET_DIRECTORY: public
+          RELEASE_NOTES_PATH: notes/release-notes.md
+        run: node scripts/publish-release.mjs
 
-          if gh release view "$TAG" --repo "$REPO" --json isDraft > /tmp/release.json 2>/dev/null; then
-            if [[ "$(jq -r '.isDraft' /tmp/release.json)" != "true" ]]; then
-              echo "::error::Cannot modify an existing published release."
-              exit 1
-            fi
-            gh release edit "$TAG" --repo "$REPO" --draft --prerelease="$PRERELEASE" --notes-file notes/release-notes.md --title "$TAG"
-            ASSETS=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
-            for NAME in $ASSETS; do
-              if [[ "$NAME" == "SHA256SUMS.txt" || "$NAME" == "build-metadata.json" || "$NAME" == *".exe" ]]; then
-                gh release delete-asset "$TAG" "$NAME" --repo "$REPO" --yes
-              fi
-            done
-          else
-            gh release create "$TAG" --repo "$REPO" --draft --prerelease="$PRERELEASE" --notes-file notes/release-notes.md --title "$TAG"
-          fi
+  verify-release:
+    name: Verify published release
+    needs: [prepare, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
 
-          gh release upload "$TAG" \
-            public/*.exe \
-            public/SHA256SUMS.txt \
-            public/build-metadata.json \
-            --repo "$REPO" \
-            --clobber
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.commit }}
 
-          gh release view "$TAG" --repo "$REPO" --json isDraft,assets \
-            --jq '"draft=" + (.isDraft|tostring) + "\nassets=" + ([.assets[].name]|join(","))'
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: verified-public-assets
+          path: public
+
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Verify published release and downloaded asset contents
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_STATUS: ${{ needs['publish-release'].outputs.status }}
+          RELEASE_ASSET_DIRECTORY: public
+          RELEASE_NOTES_PATH: notes/release-notes.md
+        run: node scripts/verify-release.mjs

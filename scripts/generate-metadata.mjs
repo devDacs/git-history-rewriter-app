@@ -5,13 +5,38 @@ import path from "node:path";
 
 const arg = (name) => process.argv.find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1);
 const exec = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
+const nodeVersion = arg("--node-version");
 const npmVersion = arg("--npm-version");
+const platform = arg("--platform");
+const architecture = arg("--architecture");
+const branch = arg("--branch");
+const buildTimestampUtc = arg("--timestamp");
 
-if (!npmVersion) {
-  throw new Error("Missing required --npm-version metadata argument.");
+for (const [option, value] of [
+  ["--node-version", nodeVersion],
+  ["--npm-version", npmVersion],
+  ["--platform", platform],
+  ["--architecture", architecture],
+  ["--branch", branch],
+  ["--timestamp", buildTimestampUtc],
+]) {
+  if (!value) throw new Error(`Missing required ${option} metadata argument.`);
 }
 if (!parseVersion(npmVersion)) {
   throw new Error(`Invalid npm version '${npmVersion}'; expected a semantic version.`);
+}
+if (!parseVersion(nodeVersion.replace(/^v/u, ""))) {
+  throw new Error(`Invalid Node.js version '${nodeVersion}'; expected a semantic version.`);
+}
+if (!/^[\w.-]+$/u.test(platform) || !/^[\w.-]+$/u.test(architecture)) {
+  throw new Error("Platform and architecture metadata must be nonempty identifier values.");
+}
+if (branch !== "main") {
+  throw new Error(`Release metadata branch must be 'main', received '${branch}'.`);
+}
+if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(buildTimestampUtc) ||
+    Number.isNaN(Date.parse(buildTimestampUtc))) {
+  throw new Error(`Invalid UTC build timestamp '${buildTimestampUtc}'.`);
 }
 
 function parseVersion(value) {
@@ -159,16 +184,20 @@ const checksums = Object.fromEntries(artifacts.map((name) => {
   if (!/\.(exe)$/iu.test(name)) return [name, crypto.createHash("sha256").update(fs.readFileSync(path.join(directory, name))).digest("hex")];
   return [name, crypto.createHash("sha256").update(fs.readFileSync(path.join(directory, name))).digest("hex")];
 }));
+const artifactSizes = Object.fromEntries(artifacts.map((name) => [
+  name,
+  fs.statSync(path.join(directory, name)).size,
+]));
 
 const metadata = {
   applicationName: packageJson.build.productName,
   applicationVersion: packageJson.version,
   gitTag: arg("--tag") ?? "",
   commitSha: arg("--commit") ?? exec("git", ["rev-parse", "HEAD"]),
-  branch: "main",
-  platform: "win32",
-  architecture: "x64",
-  nodeVersion: process.version,
+  branch,
+  platform,
+  architecture,
+  nodeVersion,
   npmVersion,
   packageManager: "npm",
   lockfile: {
@@ -179,8 +208,9 @@ const metadata = {
   electronVersion,
   githubWorkflowRunId: arg("--run-id") ?? "",
   githubWorkflowRunAttempt: arg("--run-attempt") ?? "",
-  buildTimestampUtc: arg("--timestamp") ?? new Date().toISOString(),
+  buildTimestampUtc,
   artifacts,
+  artifactSizes,
   sha256: checksums,
 };
 

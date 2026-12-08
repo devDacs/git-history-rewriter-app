@@ -16,13 +16,13 @@ const repository = process.env.GITHUB_REPOSITORY ?? "";
 const range = previous ? `${previous}..${tag}` : tag;
 let commits = "";
 try {
-  commits = git(["log", "--reverse", "--date=iso-strict", "--format=%H%x1f%an%x1f%ae%x1f%s%x1f%b", range]);
+  commits = git(["log", "--reverse", "--date=iso-strict", "--format=%H%x1f%an%x1f%ae%x1f%s%x1f%b%x00", range]);
 } catch (error) {
   console.error(`Unable to analyze git range '${range}'.`);
   throw error;
 }
 
-const records = commits ? commits.split(/\r?\n/u).filter(Boolean).map((line) => {
+const records = commits ? commits.split("\0").filter(Boolean).map((line) => {
   const [sha, author, email, subject, body] = line.split("\x1f");
   return { sha, author, email, subject, body: body ?? "" };
 }) : [];
@@ -35,6 +35,35 @@ const categories = {
   security: [],
   contributors: new Map(),
 };
+
+let generatedPrNumbers = null;
+if (repository && previous) {
+  const generated = spawnSync("gh", [
+    "api",
+    "--method", "POST",
+    `repos/${repository}/releases/generate-notes`,
+    "--field", `tag_name=${tag}`,
+    ...(previous ? ["--field", `previous_tag_name=${previous}`] : []),
+  ], { encoding: "utf8" });
+  if (generated.status === 0) {
+    try {
+      const generatedBody = JSON.parse(generated.stdout || "{}").body ?? "";
+      generatedPrNumbers = new Set(
+        [
+          ...[...generatedBody.matchAll(/\(#(\d+)\)/gu)].map((match) => Number(match[1])),
+          ...[...generatedBody.matchAll(/\/pull\/(\d+)\b/gu)].map((match) => Number(match[1])),
+        ],
+      );
+    } catch (error) {
+      console.warn(`Could not parse GitHub-generated release notes: ${error.message}`);
+    }
+  } else {
+    console.warn(
+      `GitHub-generated release notes unavailable; using Git history and available PR metadata. ` +
+      `${generated.stderr?.trim() || "gh api returned no details."}`,
+    );
+  }
+}
 
 for (const commit of records) {
   const text = `${commit.subject}\n${commit.body}`;
@@ -79,17 +108,42 @@ if (categories.contributors.size) {
 }
 
 if (repository) {
-  const prResult = spawnSync("gh", [
-    "pr", "list", "--repo", repository, "--state", "merged", "--limit", "100",
-    "--json", "number,title,author,mergeCommit",
-  ], { encoding: "utf8" });
-  if (prResult.status === 0) {
+  let prs = [];
+  if (generatedPrNumbers) {
+    for (const number of generatedPrNumbers) {
+      const prResult = spawnSync("gh", [
+        "pr", "view", String(number), "--repo", repository,
+        "--json", "number,title,author,mergeCommit",
+      ], { encoding: "utf8" });
+      if (prResult.status === 0) {
+        prs.push(JSON.parse(prResult.stdout || "{}"));
+      } else {
+        console.warn(`Could not load merged pull request #${number}: ${prResult.stderr?.trim() || "gh returned no details."}`);
+      }
+    }
+  } else {
+    const prResult = spawnSync("gh", [
+      "pr", "list", "--repo", repository, "--state", "merged", "--limit", "1000",
+      "--json", "number,title,author,mergeCommit",
+    ], { encoding: "utf8" });
+    if (prResult.status === 0) {
+      prs = JSON.parse(prResult.stdout || "[]");
+      if (prs.length >= 1000) {
+        console.warn("Merged pull request fallback reached its 1000-entry limit; some PR metadata may be omitted.");
+      }
+    } else {
+      console.warn(`Could not list merged pull requests: ${prResult.stderr?.trim() || "gh returned no details."}`);
+    }
+  }
+  if (prs.length) {
     const mergedCommitShas = new Set(records.map((item) => item.sha));
-    const prs = JSON.parse(prResult.stdout || "[]")
+    const relevantPrs = prs
       .filter((pr) => pr.mergeCommit?.oid)
-      .filter((pr) => mergedCommitShas.has(pr.mergeCommit.oid) ||
-        records.some((item) => pr.title && pr.title.includes(item.subject)));
-    const uniquePrs = [...new Map(prs.map((pr) => [pr.number, pr])).values()];
+      .filter((pr) => generatedPrNumbers
+        ? generatedPrNumbers.has(pr.number)
+        : mergedCommitShas.has(pr.mergeCommit.oid) ||
+          records.some((item) => pr.title && pr.title.includes(item.subject)));
+    const uniquePrs = [...new Map(relevantPrs.map((pr) => [pr.number, pr])).values()];
     if (uniquePrs.length) {
       markdown += "\n## Merged pull requests\n\n";
       markdown += uniquePrs.map((pr) => {
@@ -102,7 +156,10 @@ if (repository) {
 }
 
 if (repository) {
-  markdown += `\n## Full changelog\n\n[Compare ${previous || "the initial commit"} with ${tag}](https://github.com/${repository}/compare/${previous || git(["rev-list", "--max-parents=0", tag]).split(/\r?\n/u)[0]}...${tag})\n`;
+  const changelogUrl = previous
+    ? `https://github.com/${repository}/compare/${previous}...${tag}`
+    : `https://github.com/${repository}/tree/${tag}`;
+  markdown += `\n## Full changelog\n\n[${previous ? `Compare ${previous} with ${tag}` : `Browse ${tag}`}](${changelogUrl})\n`;
 }
 
 fs.writeFileSync("release-notes.md", markdown);
