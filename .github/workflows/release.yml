@@ -163,6 +163,12 @@ jobs:
             Get-ChildItem release -File | Format-Table Name,Length
             throw "Expected one NSIS and one portable executable, found $($files.Count)."
           }
+          $expectedInstaller = "Git.History.Rewriter-Setup-${{ needs.prepare.outputs.version }}.exe"
+          $expectedPortable = "Git.History.Rewriter-Portable-${{ needs.prepare.outputs.version }}.exe"
+          if ($files.Name -notcontains $expectedInstaller -or $files.Name -notcontains $expectedPortable) {
+            Get-ChildItem release -File | Format-Table Name,Length
+            throw "Expected canonical release assets '$expectedInstaller' and '$expectedPortable'."
+          }
           foreach ($file in $files) {
             if ($file.Length -lt 1MB) { throw "Artifact is unexpectedly small: $($file.Name) ($($file.Length) bytes)" }
           }

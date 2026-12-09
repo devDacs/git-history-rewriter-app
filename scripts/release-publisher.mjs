@@ -19,6 +19,10 @@ function normalizeSha(value) {
   return String(value ?? "").toLowerCase();
 }
 
+function canonicalGitHubAssetName(name) {
+  return name.replaceAll(" ", ".");
+}
+
 function isSemanticVersion(value) {
   return typeof value === "string" &&
     /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u.test(value);
@@ -231,10 +235,15 @@ export function createGitHubReleaseApi({
   }
 
   async function uploadAsset(release, file) {
+    const name = canonicalGitHubAssetName(file.name);
+    assert(
+      name === file.name,
+      `Release asset '${file.name}' must use its canonical GitHub filename '${name}'.`,
+    );
     const uploadBase = release.upload_url.split("{", 1)[0];
     const url = new URL(uploadBase);
-    url.searchParams.set("name", file.name);
-    console.info(`Uploading release asset: releaseId=${release.id}, name=${JSON.stringify(file.name)}, size=${file.size}.`);
+    url.searchParams.set("name", name);
+    console.info(`Uploading release asset: releaseId=${release.id}, name=${JSON.stringify(name)}, size=${file.size}.`);
     const response = await fetchImpl(url, {
       method: "POST",
       headers: {
@@ -245,7 +254,7 @@ export function createGitHubReleaseApi({
       body: createReadStream(file.path),
       duplex: "half",
     });
-    console.info(`Release asset upload HTTP response: status=${response.status}, requestedName=${JSON.stringify(file.name)}.`);
+    console.info(`Release asset upload HTTP response: status=${response.status}, requestedName=${JSON.stringify(name)}.`);
     if (!response.ok) {
       const detail = (await response.text()).slice(0, 1000);
       throw new Error(`Could not upload '${file.name}': HTTP ${response.status}: ${detail}`);
@@ -256,8 +265,8 @@ export function createGitHubReleaseApi({
         `name=${JSON.stringify(asset?.name)}, size=${asset?.size ?? "(missing)"}, state=${asset?.state ?? "(missing)"}.`,
     );
     assert(asset && asset.id !== undefined && asset.id !== null, `GitHub upload response for '${file.name}' has no asset ID.`);
-    assert(asset.name === file.name, `GitHub upload response name '${asset.name}' does not match '${file.name}'.`);
-    assert(asset.size === file.size, `GitHub upload response size for '${file.name}' does not match the local file.`);
+    assert(asset.name === name, `GitHub upload response name '${asset.name}' does not match '${name}'.`);
+    assert(asset.size === file.size, `GitHub upload response size for '${name}' does not match the local file.`);
     return asset;
   }
 
@@ -397,12 +406,13 @@ export async function validateLocalRelease(directory, {
   assert(executableNames.length === 2, "Build metadata must list exactly two Windows executable assets.");
   assert(executableNames.some((name) => /Setup.*\.exe$/iu.test(name)), "NSIS installer is not listed in build metadata.");
   assert(executableNames.some((name) => /Portable.*\.exe$/iu.test(name)), "Portable executable is not listed in build metadata.");
+  const canonicalApplicationName = canonicalGitHubAssetName(metadata.applicationName);
   assert(
-    executableNames.includes(`${metadata.applicationName}-Setup-${metadata.applicationVersion}.exe`),
+    executableNames.includes(`${canonicalApplicationName}-Setup-${metadata.applicationVersion}.exe`),
     "The NSIS installer filename does not match the application name and release version.",
   );
   assert(
-    executableNames.includes(`${metadata.applicationName}-Portable-${metadata.applicationVersion}.exe`),
+    executableNames.includes(`${canonicalApplicationName}-Portable-${metadata.applicationVersion}.exe`),
     "The portable executable filename does not match the application name and release version.",
   );
   assert(metadata.artifacts.length === 3, "Build metadata must list exactly the two executables and checksum file.");

@@ -53,10 +53,12 @@ Release notes use GitHub-generated notes and merged-PR information when availabl
 
 Verified public assets are:
 
-- `Git History Rewriter-Setup-<version>.exe`
-- `Git History Rewriter-Portable-<version>.exe`
+- `Git.History.Rewriter-Setup-<version>.exe`
+- `Git.History.Rewriter-Portable-<version>.exe`
 - `SHA256SUMS.txt`
 - `build-metadata.json`
+
+GitHub returns the release executable names with spaces in the application name replaced by dots. The Windows `artifactName` settings therefore emit the dotted canonical names locally, before checksums and build metadata are generated. Upload requests and responses, draft recovery, release inventory validation, metadata, and `SHA256SUMS.txt` all use those same exact filenames. URL query encoding preserves the requested name; do not reintroduce spaces or accept arbitrary server-side name differences.
 
 The metadata records the source tag/commit, Windows build environment, package-lock hash, artifact sizes, and SHA-256 values. The installer is a per-user, one-click NSIS installer. The portable executable is produced by electron-builder's `portable` target and is tested without installation. Both smoke tests wait for a renderer-ready marker, not only process survival.
 
@@ -69,7 +71,7 @@ The installer smoke test uses electron-builder's configured per-user default (wi
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash ".\Git History Rewriter-Setup-0.2.0.exe" -Algorithm SHA256
+Get-FileHash ".\Git.History.Rewriter-Setup-0.2.0.exe" -Algorithm SHA256
 Get-Content ".\SHA256SUMS.txt"
 ```
 

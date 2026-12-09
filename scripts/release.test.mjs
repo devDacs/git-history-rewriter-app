@@ -109,8 +109,8 @@ function createPublishFixture(context, {
   }));
   fs.writeFileSync(path.join(sourceDirectory, "package-lock.json"), lockBytes);
   const binaryFiles = [
-    [`Git History Rewriter-Setup-${version}.exe`, Buffer.from("installer bytes")],
-    [`Git History Rewriter-Portable-${version}.exe`, Buffer.from("portable bytes")],
+    [`Git.History.Rewriter-Setup-${version}.exe`, Buffer.from("installer bytes")],
+    [`Git.History.Rewriter-Portable-${version}.exe`, Buffer.from("portable bytes")],
   ];
   for (const [name, bytes] of binaryFiles) fs.writeFileSync(path.join(directory, name), bytes);
   const sumLines = binaryFiles
@@ -247,11 +247,11 @@ test("release listing includes drafts and paginates", async () => {
   assert.ok(releases.some((release) => release.draft));
 });
 
-test("GitHub upload uses the expected filename and validates the returned asset", async (context) => {
+test("GitHub upload preserves the expected filename and validates the returned asset", async (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-upload-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const bytes = Buffer.from("portable executable fixture");
-  const file = { name: "Git History Rewriter-Portable-0.2.0.exe", path: path.join(root, "portable.exe"), size: bytes.length };
+  const bytes = Buffer.from("release metadata fixture");
+  const file = { name: "build-metadata.json", path: path.join(root, "build-metadata.json"), size: bytes.length };
   fs.writeFileSync(file.path, bytes);
   let request;
   const api = createGitHubReleaseApi({
@@ -301,16 +301,87 @@ test("GitHub upload uses the expected filename and validates the returned asset"
   );
 });
 
+test("GitHub's dot-normalized executable filename is the expected upload response", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-upload-canonical-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = Buffer.from("portable executable fixture");
+  const file = {
+    name: "Git.History.Rewriter-Portable-0.2.0.exe",
+    path: path.join(root, "portable.exe"),
+    size: bytes.length,
+  };
+  fs.writeFileSync(file.path, bytes);
+  let requestedName;
+  const api = createGitHubReleaseApi({
+    token: "test-token",
+    apiUrl: "https://api.example.test",
+    fetchImpl: async (url, options) => {
+      requestedName = new URL(url).searchParams.get("name");
+      for await (const _chunk of options.body) {
+        // Consume the upload stream as a real fetch implementation would.
+      }
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ id: 43, name: "Git.History.Rewriter-Portable-0.2.0.exe", size: file.size, state: "uploaded" }),
+      };
+    },
+  });
+
+  const asset = await api.uploadAsset({
+    id: 7,
+    upload_url: "https://uploads.github.com/repos/fixture/project/releases/7/assets{?name,label}",
+  }, file);
+  assert.equal(requestedName, "Git.History.Rewriter-Portable-0.2.0.exe");
+  assert.equal(asset.name, "Git.History.Rewriter-Portable-0.2.0.exe");
+});
+
+test("refuses a spaced upload filename before contacting GitHub", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-upload-spaced-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = {
+    name: "Git History Rewriter-Portable-0.2.0.exe",
+    path: path.join(root, "portable.exe"),
+    size: 1,
+  };
+  fs.writeFileSync(file.path, "x");
+  let contactedGitHub = false;
+  const api = createGitHubReleaseApi({
+    token: "test-token",
+    apiUrl: "https://api.example.test",
+    fetchImpl: async () => {
+      contactedGitHub = true;
+      throw new Error("upload should not be attempted");
+    },
+  });
+
+  await assert.rejects(
+    api.uploadAsset({
+      id: 7,
+      upload_url: "https://uploads.github.com/repos/fixture/project/releases/7/assets{?name,label}",
+    }, file),
+    /must use its canonical GitHub filename 'Git\.History\.Rewriter-Portable-0\.2\.0\.exe'/u,
+  );
+  assert.equal(contactedGitHub, false);
+});
+
+test("electron-builder configures canonical dotted Windows asset filenames", () => {
+  const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  assert.equal(packageJson.build.win.artifactName, "Git.History.Rewriter-Setup-${version}.${ext}");
+  assert.equal(packageJson.build.portable.artifactName, "Git.History.Rewriter-Portable-${version}.${ext}");
+});
+
 test("checksum script hashes exactly the two public executable formats", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-checksum-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, "Git History Rewriter-Setup-0.2.0.exe"), "installer");
-  fs.writeFileSync(path.join(root, "Git History Rewriter-Portable-0.2.0.exe"), "portable");
+  fs.writeFileSync(path.join(root, "Git.History.Rewriter-Setup-0.2.0.exe"), "installer");
+  fs.writeFileSync(path.join(root, "Git.History.Rewriter-Portable-0.2.0.exe"), "portable");
 
   run(process.execPath, ["scripts/generate-checksums.mjs", `--directory=${root}`], { cwd: process.cwd() });
   const sums = fs.readFileSync(path.join(root, "SHA256SUMS.txt"), "utf8");
-  assert.match(sums, /Git History Rewriter-Setup-0\.2\.0\.exe/u);
-  assert.match(sums, /Git History Rewriter-Portable-0\.2\.0\.exe/u);
+  assert.match(sums, /Git\.History\.Rewriter-Setup-0\.2\.0\.exe/u);
+  assert.match(sums, /Git\.History\.Rewriter-Portable-0\.2\.0\.exe/u);
+  assert.doesNotMatch(sums, /Git History Rewriter/u);
   assert.equal(sums.trim().split("\n").length, 2);
 });
 
@@ -634,6 +705,34 @@ test("reuses a valid draft asset and uploads the remaining assets", async (conte
   assert.ok(api.releaseListCalls > 0, "existing drafts should be recovered from the release list");
 });
 
+test("recovers a canonical dot-named asset after the upload response is lost", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const uploadAsset = api.uploadAsset.bind(api);
+  let lostResponse = false;
+  api.uploadAsset = async (release, file) => {
+    const asset = await uploadAsset(release, file);
+    if (!lostResponse && file.name.includes("-Portable-")) {
+      lostResponse = true;
+      throw new Error("simulated lost upload response");
+    }
+    return asset;
+  };
+
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  const portableName = fixture.binaries[1][0];
+  assert.equal(api.assets.filter((asset) => asset.name === portableName).length, 1);
+  assert.equal(api.deletes, 0);
+});
+
 test("missing local portable executable fails before creating a release", async (context) => {
   const fixture = createPublishFixture(context);
   fs.unlinkSync(path.join(fixture.directory, fixture.binaries[1][0]));
@@ -700,7 +799,7 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
     {
       asset: {
         id: 42,
-        name: "Git.History.Rewriter-Portable-0.1.1-rc.1.exe",
+        name: "Git History Rewriter-Portable-0.2.0.exe",
         size: Buffer.byteLength("legacy portable"),
         state: "uploaded",
         bytes: Buffer.from("legacy portable"),
@@ -712,7 +811,7 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
         state: "uploaded",
         bytes: installerBytes,
       }],
-      error: /unexpected asset 'Git\.History\.Rewriter-Portable-0\.1\.1-rc\.1\.exe'/u,
+      error: /unexpected asset 'Git History Rewriter-Portable-0\.2\.0\.exe'/u,
     },
   ];
 
@@ -747,6 +846,49 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
     assert.equal(api.uploads, 0);
     assert.deepEqual(api.assets, [asset, ...extraAssets]);
   }
+});
+
+test("refuses duplicate same-name draft assets without changing the draft", async (context) => {
+  const fixture = createPublishFixture(context);
+  const portableName = fixture.binaries[1][0];
+  const portableBytes = fs.readFileSync(path.join(fixture.directory, portableName));
+  const duplicateAssets = [51, 52].map((id) => ({
+    id,
+    name: portableName,
+    size: portableBytes.length,
+    state: "uploaded",
+    bytes: portableBytes,
+  }));
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    release: {
+      id: 1,
+      html_url: "https://example.test/release",
+      tag_name: fixture.tag,
+      target_commitish: "main",
+      name: fixture.tag,
+      body: fixture.notes,
+      draft: true,
+      prerelease: false,
+    },
+    assets: duplicateAssets,
+  });
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /multiple assets named 'Git\.History\.Rewriter-Portable/u,
+  );
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+  assert.equal(api.uploads, 0);
+  assert.deepEqual(api.assets, duplicateAssets);
 });
 
 test("safely resumes publication after an interrupted draft upload", async (context) => {
@@ -829,7 +971,7 @@ test("verification fails if a successful upload response never becomes visible",
       notes: fixture.notes,
       sourceDirectory: fixture.sourceDirectory,
     }),
-    /missing asset 'Git History Rewriter-Portable-0\.2\.0\.exe'/u,
+    /missing asset 'Git\.History\.Rewriter-Portable-0\.2\.0\.exe'/u,
   );
   assert.equal(api.release.draft, true);
 });

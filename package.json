@@ -34,10 +34,10 @@
         "nsis",
         "portable"
       ],
-      "artifactName": "${productName}-Setup-${version}.${ext}"
+      "artifactName": "Git.History.Rewriter-Setup-${version}.${ext}"
     },
     "portable": {
-      "artifactName": "${productName}-Portable-${version}.${ext}"
+      "artifactName": "Git.History.Rewriter-Portable-${version}.${ext}"
     },
     "nsis": {
       "oneClick": true,
