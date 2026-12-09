@@ -219,6 +219,13 @@ test("checksum script hashes exactly the two public executable formats", (contex
   assert.equal(sums.trim().split("\n").length, 2);
 });
 
+test("Windows smoke-test helpers handle scalar collections and registry paths", {
+  skip: process.platform !== "win32",
+}, () => {
+  const testScript = path.join(process.cwd(), "scripts/windows-smoke-test.helpers.test.ps1");
+  run("pwsh", ["-NoLogo", "-NoProfile", "-File", testScript], { cwd: process.cwd() });
+});
+
 test("metadata works without npm in PATH and preserves exact dependency versions and schema", (context) => {
   const { root, release } = createMetadataFixture(context);
   const emptyPath = path.join(root, "empty-path");

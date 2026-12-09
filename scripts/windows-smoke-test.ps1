@@ -38,6 +38,7 @@ $installerProcess = $null
 $installerStarted = $false
 $installationExecutable = $null
 
+. "$PSScriptRoot\windows-smoke-test.helpers.ps1"
 Start-Transcript -Path $logPath -Force | Out-Null
 
 function Get-ObjectPropertyValue {
@@ -49,16 +50,6 @@ function Get-ObjectPropertyValue {
   $property = $Object.PSObject.Properties[$Name]
   if ($property) { return $property.Value }
   return $null
-}
-
-function Get-DisplayIconPath {
-  param([string]$DisplayIcon)
-
-  if (-not $DisplayIcon) { return $null }
-  if ($DisplayIcon -match '^\s*"(?<path>[^"]+)"') {
-    return $Matches.path
-  }
-  return ($DisplayIcon -replace ',\s*-?\d+$', '').Trim('"')
 }
 
 function Get-ApplicationUninstallEntries {
@@ -90,29 +81,19 @@ function Get-ApplicationSearchRoots {
     (Join-Path $env:LOCALAPPDATA 'Programs'),
     $env:ProgramFiles,
     ${env:ProgramFiles(x86)}
-  ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
-    Select-Object -Unique
-  return $roots
+  )
+  $existingRoots = @(
+    $roots |
+      Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+      Select-Object -Unique
+  )
+  return $existingRoots
 }
 
 function Get-InstalledApplicationCandidates {
   param([object[]]$RegistryEntries = @())
 
-  $candidateDirectories = @(
-    foreach ($entry in $RegistryEntries) {
-      if ($entry.InstallLocation -and (Test-Path -LiteralPath $entry.InstallLocation -PathType Container)) {
-        $entry.InstallLocation
-      }
-      if ($entry.DisplayIcon) {
-        $iconPath = Get-DisplayIconPath -DisplayIcon $entry.DisplayIcon
-        if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-          Split-Path -Parent $iconPath
-        } elseif (Test-Path -LiteralPath $iconPath -PathType Container) {
-          $iconPath
-        }
-      }
-    }
-  )
+  $candidateDirectories = @(Get-RegisteredInstallDirectories -RegistryEntries $RegistryEntries)
 
   $searchRoots = @(Get-ApplicationSearchRoots)
   $candidateFiles = @(
@@ -135,11 +116,10 @@ function Get-InstalledApplicationCandidates {
     }
   )
 
-  $uniqueCandidates = @{}
-  foreach ($candidate in $candidateFiles) {
-    $uniqueCandidates[$candidate.FullName] = $candidate
-  }
-  return @($uniqueCandidates.Values | Sort-Object FullName)
+  $uniqueCandidates = @(
+    $candidateFiles | Sort-Object FullName -Unique
+  )
+  return $uniqueCandidates
 }
 
 function Write-InstallationDiagnostics {
@@ -180,14 +160,12 @@ function Write-InstallationDiagnostics {
   }
 
   foreach ($entry in $entries) {
-    $iconPath = Get-DisplayIconPath -DisplayIcon $entry.DisplayIcon
+    $entryDirectories = @(Get-RegisteredInstallDirectories -RegistryEntries @($entry))
     $registeredDirectories = @(
-      $entry.InstallLocation
-      if ($iconPath -and (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
-        Split-Path -Parent $iconPath
-      }
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
-      Select-Object -Unique
+      $entryDirectories |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+        Select-Object -Unique
+    )
     foreach ($registeredDirectory in $registeredDirectories) {
       Write-Host "Registered installation directory contents: $registeredDirectory"
       Get-ChildItem -LiteralPath $registeredDirectory -Force -Recurse -Depth 2 -ErrorAction SilentlyContinue |
@@ -215,7 +193,10 @@ function Write-InstallationDiagnostics {
         -Depth 4 `
         -ErrorAction SilentlyContinue
     }
-  ) | Sort-Object FullName -Unique
+  )
+  $executableMatches = @(
+    $executableMatches | Sort-Object FullName -Unique
+  )
   if ($executableMatches.Count -eq 0) {
     Write-Host "No '$applicationExecutable' was found under the standard per-user or per-machine program roots."
   } else {
@@ -346,15 +327,10 @@ try {
 
     $registryEntries = @(Get-ApplicationUninstallEntries)
     $applicationCandidates = @(Get-InstalledApplicationCandidates -RegistryEntries $registryEntries)
-    if ($applicationCandidates.Count -eq 0) {
-      throw "NSIS returned exit code 0, but '$applicationExecutable' was not found from uninstall registry metadata or within the targeted standard program roots. See the installation diagnostics above."
-    }
-    if ($applicationCandidates.Count -gt 1) {
-      $candidatePaths = $applicationCandidates | Select-Object -ExpandProperty FullName
-      throw "Found multiple '$applicationExecutable' files; refusing an ambiguous launch:`n$($candidatePaths -join "`n")"
-    }
-
-    $script:installationExecutable = $applicationCandidates[0].FullName
+    $selectedCandidate = Select-ApplicationExecutableCandidate `
+      -Candidates $applicationCandidates `
+      -ExecutableName $applicationExecutable
+    $script:installationExecutable = $selectedCandidate.FullName
     Write-Host "Discovered installed application from verified installation state: $script:installationExecutable"
     Start-And-VerifyApplication -Path $script:installationExecutable
   } else {
@@ -387,11 +363,20 @@ try {
   if ($Mode -eq 'installer' -and $installerStarted -and $installationExecutable) {
     $installDirectory = Split-Path -Parent $installationExecutable
     $uninstallEntry = @(Get-ApplicationUninstallEntries |
-      Where-Object { $_.InstallLocation -eq $installDirectory } |
+      Where-Object {
+        $registeredDirectories = @(Get-RegisteredInstallDirectories -RegistryEntries @($_))
+        $registeredDirectories -contains [IO.Path]::GetFullPath($installDirectory)
+      } |
       Select-Object -First 1)
-    if ($uninstallEntry.Count -gt 0 -and $uninstallEntry[0].QuietUninstallString -match '^\s*"(?<path>[^"]+)"(?<arguments>.*)$') {
-      $uninstallerPath = $Matches.path
-      $uninstallerArguments = $Matches.arguments.Trim()
+    $quietUninstallCommand = if ($uninstallEntry.Count -gt 0) {
+      $uninstallEntry[0].QuietUninstallString
+    } else {
+      $null
+    }
+    $uninstallParts = Get-UninstallCommandParts -UninstallCommand $quietUninstallCommand
+    if ($uninstallParts) {
+      $uninstallerPath = $uninstallParts.Path
+      $uninstallerArguments = $uninstallParts.Arguments
       if (-not (Test-Path -LiteralPath $uninstallerPath -PathType Leaf)) {
         Write-Warning "Registered uninstaller was not found: $uninstallerPath"
       } else {

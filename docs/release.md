@@ -85,7 +85,7 @@ If building or testing fails, no release is published. Preserve and inspect the 
 
 ## Troubleshooting
 
-- Installer test: inspect the installer-test logs for the recorded exit code, registry entries, resolved install path, and bounded search results. The expected fallback location is `%LOCALAPPDATA%\Programs\Git History Rewriter\`, but NSIS's registry `InstallLocation` is authoritative.
+- Installer test: inspect the installer-test logs for the recorded exit code, registry entries, resolved install path, and bounded search results. NSIS may derive a sanitized product directory (the observed path was `%LOCALAPPDATA%\Programs\git-history-rewriter\`); use the registry `InstallLocation`/`DisplayIcon` as authoritative rather than assuming a product-name folder.
 - Portable test: inspect the portable-test logs and confirm that no normal installation directory was created.
 - Missing Git test dependency: install `git-filter-repo` for local integration tests.
 - Main ancestry failure: merge the release commit into `main` before tagging; do not force-move a release tag.
