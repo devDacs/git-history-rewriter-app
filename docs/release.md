@@ -62,6 +62,8 @@ The metadata records the source tag/commit, Windows build environment, package-l
 
 The workflow verifies a newly published release byte-for-byte against the staged build. On reruns of an already-published tag, it instead verifies the published assets against that release's own metadata and checksums, plus the requested source identity; this does not assume packaging is byte-for-byte reproducible across builds.
 
+The installer smoke test uses electron-builder's configured per-user default (without overriding NSIS `/D`). It derives the executable filename from `package.json`, resolves the actual install path from uninstall registry metadata and bounded searches of standard program directories, and fails if the installer exits unsuccessfully or the executable is missing/ambiguous. Its log records the installer result, registry entries, and targeted directory diagnostics.
+
 ## Verify downloads
 
 On Windows PowerShell:
@@ -83,7 +85,7 @@ If building or testing fails, no release is published. Preserve and inspect the 
 
 ## Troubleshooting
 
-- Installer test: inspect the per-user test installation under the runner temp directory and the installer-test logs.
+- Installer test: inspect the installer-test logs for the recorded exit code, registry entries, resolved install path, and bounded search results. The expected fallback location is `%LOCALAPPDATA%\Programs\Git History Rewriter\`, but NSIS's registry `InstallLocation` is authoritative.
 - Portable test: inspect the portable-test logs and confirm that no normal installation directory was created.
 - Missing Git test dependency: install `git-filter-repo` for local integration tests.
 - Main ancestry failure: merge the release commit into `main` before tagging; do not force-move a release tag.
