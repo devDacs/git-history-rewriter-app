@@ -212,13 +212,15 @@ class FakeReleaseApi {
   async uploadAsset(_release, file) {
     this.uploads += 1;
     const bytes = fs.readFileSync(file.path);
-    this.assets.push({
+    const asset = {
       id: this.nextAssetId++,
       name: file.name,
       size: bytes.length,
       state: "uploaded",
       bytes,
-    });
+    };
+    this.assets.push(asset);
+    return asset;
   }
 }
 
@@ -243,6 +245,60 @@ test("release listing includes drafts and paginates", async () => {
   assert.equal(releases.length, 101);
   assert.deepEqual(requests.map((url) => new URL(url).searchParams.get("page")), ["1", "2"]);
   assert.ok(releases.some((release) => release.draft));
+});
+
+test("GitHub upload uses the expected filename and validates the returned asset", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-upload-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = Buffer.from("portable executable fixture");
+  const file = { name: "Git History Rewriter-Portable-0.2.0.exe", path: path.join(root, "portable.exe"), size: bytes.length };
+  fs.writeFileSync(file.path, bytes);
+  let request;
+  const api = createGitHubReleaseApi({
+    token: "test-token",
+    apiUrl: "https://api.example.test",
+    fetchImpl: async (url, options) => {
+      request = { url: String(url), options };
+      const received = [];
+      for await (const chunk of options.body) received.push(chunk);
+      assert.deepEqual(Buffer.concat(received), bytes);
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ id: 42, name: file.name, size: file.size, state: "uploaded" }),
+      };
+    },
+  });
+
+  const asset = await api.uploadAsset({
+    id: 7,
+    upload_url: "https://uploads.github.com/repos/fixture/project/releases/7/assets{?name,label}",
+  }, file);
+  assert.equal(new URL(request.url).searchParams.get("name"), file.name);
+  assert.equal(request.options.method, "POST");
+  assert.deepEqual(asset, { id: 42, name: file.name, size: file.size, state: "uploaded" });
+
+  const failingApi = createGitHubReleaseApi({
+    token: "test-token",
+    apiUrl: "https://api.example.test",
+    fetchImpl: async (_url, options) => {
+      for await (const _chunk of options.body) {
+        // Consume the request stream as a real fetch implementation would.
+      }
+      return {
+        ok: false,
+        status: 503,
+        text: async () => "temporary upload failure",
+      };
+    },
+  });
+  await assert.rejects(
+    failingApi.uploadAsset({
+      id: 7,
+      upload_url: "https://uploads.github.com/repos/fixture/project/releases/7/assets{?name,label}",
+    }, file),
+    /HTTP 503: temporary upload failure/u,
+  );
 });
 
 test("checksum script hashes exactly the two public executable formats", (context) => {
@@ -352,7 +408,7 @@ test("publishes when draft lookup-by-tag is unavailable and safely no-ops on rer
   assert.equal(api.release.prerelease, false);
   assert.equal(api.assets.length, 4);
   assert.equal(api.latest.tag_name, fixture.tag);
-  assert.ok(api.releaseListCalls >= 2, "draft discovery should use the release list before and after asset synchronization");
+  assert.ok(api.releaseListCalls >= 1, "draft discovery should use the release list");
   const updateCount = api.updates;
 
   const repeat = await publishRelease(api, {
@@ -537,7 +593,7 @@ test("already-published release verification does not require byte-for-byte repr
   assert.equal(api.updates, updateCount);
 });
 
-test("repairs only invalid/missing draft assets while preserving valid assets", async (context) => {
+test("reuses a valid draft asset and uploads the remaining assets", async (context) => {
   const fixture = createPublishFixture(context);
   const installerPath = path.join(fixture.directory, fixture.binaries[0][0]);
   const installerBytes = fs.readFileSync(installerPath);
@@ -559,11 +615,7 @@ test("repairs only invalid/missing draft assets while preserving valid assets", 
       draft: true,
       prerelease: false,
     },
-    assets: [
-      goodAsset,
-      { id: 2, name: fixture.binaries[1][0], size: 5, state: "uploaded", bytes: Buffer.from("stale") },
-      { id: 3, name: "obsolete.zip", size: 3, state: "uploaded", bytes: Buffer.from("old") },
-    ],
+    assets: [goodAsset],
   });
 
   const result = await publishRelease(api, {
@@ -576,11 +628,165 @@ test("repairs only invalid/missing draft assets while preserving valid assets", 
   });
   assert.equal(result.status, "published");
   assert.ok(api.assets.some((asset) => asset.id === goodAsset.id), "valid installer asset should be preserved");
-  assert.ok(!api.assets.some((asset) => asset.name === "obsolete.zip"), "unexpected stale asset should be removed");
   assert.equal(api.assets.length, 4);
   assert.equal(api.uploads, 3);
-  assert.equal(api.deletes, 2);
+  assert.equal(api.deletes, 0);
   assert.ok(api.releaseListCalls > 0, "existing drafts should be recovered from the release list");
+});
+
+test("missing local portable executable fails before creating a release", async (context) => {
+  const fixture = createPublishFixture(context);
+  fs.unlinkSync(path.join(fixture.directory, fixture.binaries[1][0]));
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /Unexpected release asset inventory/u,
+  );
+  assert.equal(api.release, null);
+});
+
+test("portable upload failure remains a failure and does not publish an incomplete draft", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const uploadAsset = api.uploadAsset.bind(api);
+  api.uploadAsset = async (release, file) => {
+    if (file.name.includes("-Portable-")) {
+      throw new Error(`Could not upload '${file.name}': HTTP 503: simulated failure`);
+    }
+    return uploadAsset(release, file);
+  };
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /Portable.*HTTP 503/u,
+  );
+  assert.equal(api.release.draft, true);
+  assert.equal(api.updates, 0);
+});
+
+test("conflicting or unexpected draft assets fail without deletion or note updates", async (context) => {
+  const fixture = createPublishFixture(context);
+  const portableName = fixture.binaries[1][0];
+  const portablePath = path.join(fixture.directory, portableName);
+  const expectedSize = fs.statSync(portablePath).size;
+  const cases = [
+    {
+      asset: {
+        id: 41,
+        name: portableName,
+        size: expectedSize,
+        state: "uploaded",
+        bytes: Buffer.from("conflicting portable bytes"),
+      },
+      error: /conflicting contents/u,
+    },
+    {
+      asset: {
+        id: 42,
+        name: "obsolete.zip",
+        size: 3,
+        state: "uploaded",
+        bytes: Buffer.from("old"),
+      },
+      error: /unexpected asset 'obsolete\.zip'/u,
+    },
+  ];
+
+  for (const { asset, error } of cases) {
+    const api = new FakeReleaseApi({
+      commit: fixture.commit,
+      release: {
+        id: 1,
+        html_url: "https://example.test/release",
+        tag_name: fixture.tag,
+        target_commitish: "main",
+        name: fixture.tag,
+        body: "old draft notes",
+        draft: true,
+        prerelease: false,
+      },
+      assets: [asset],
+    });
+    await assert.rejects(
+      publishRelease(api, {
+        repository: "fixture/project",
+        tag: fixture.tag,
+        commit: fixture.commit,
+        directory: fixture.directory,
+        notes: fixture.notes,
+        sourceDirectory: fixture.sourceDirectory,
+      }),
+      error,
+    );
+    assert.equal(api.updates, 0);
+    assert.equal(api.deletes, 0);
+    assert.equal(api.uploads, 0);
+    assert.equal(api.assets[0], asset);
+  }
+});
+
+test("verification retries short-lived asset-list visibility and still requires every asset", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const listAssets = api.listAssets.bind(api);
+  let listCalls = 0;
+  api.listAssets = async (...args) => {
+    listCalls += 1;
+    if (listCalls === 2) return [];
+    return listAssets(...args);
+  };
+
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  assert.ok(listCalls >= 3, "verification should retry after an incomplete asset-list response");
+});
+
+test("verification fails if a successful upload response never becomes visible", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const uploadAsset = api.uploadAsset.bind(api);
+  api.uploadAsset = async (release, file) => {
+    const uploaded = await uploadAsset(release, file);
+    if (file.name.includes("-Portable-")) {
+      api.assets = api.assets.filter((asset) => asset.id !== uploaded.id);
+    }
+    return uploaded;
+  };
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /missing asset 'Git History Rewriter-Portable-0\.2\.0\.exe'/u,
+  );
+  assert.equal(api.release.draft, true);
 });
 
 test("published asset mismatch fails without modifying the published release", async (context) => {

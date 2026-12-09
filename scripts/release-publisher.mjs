@@ -234,6 +234,7 @@ export function createGitHubReleaseApi({
     const uploadBase = release.upload_url.split("{", 1)[0];
     const url = new URL(uploadBase);
     url.searchParams.set("name", file.name);
+    console.info(`Uploading release asset: releaseId=${release.id}, name=${JSON.stringify(file.name)}, size=${file.size}.`);
     const response = await fetchImpl(url, {
       method: "POST",
       headers: {
@@ -244,11 +245,20 @@ export function createGitHubReleaseApi({
       body: createReadStream(file.path),
       duplex: "half",
     });
+    console.info(`Release asset upload HTTP response: status=${response.status}, requestedName=${JSON.stringify(file.name)}.`);
     if (!response.ok) {
       const detail = (await response.text()).slice(0, 1000);
       throw new Error(`Could not upload '${file.name}': HTTP ${response.status}: ${detail}`);
     }
-    return response.json();
+    const asset = await response.json();
+    console.info(
+      `Release asset upload record: id=${asset?.id ?? "(missing)"}, ` +
+        `name=${JSON.stringify(asset?.name)}, size=${asset?.size ?? "(missing)"}, state=${asset?.state ?? "(missing)"}.`,
+    );
+    assert(asset && asset.id !== undefined && asset.id !== null, `GitHub upload response for '${file.name}' has no asset ID.`);
+    assert(asset.name === file.name, `GitHub upload response name '${asset.name}' does not match '${file.name}'.`);
+    assert(asset.size === file.size, `GitHub upload response size for '${file.name}' does not match the local file.`);
+    return asset;
   }
 
   return {
@@ -268,11 +278,6 @@ export function createGitHubReleaseApi({
       return request(apiPath(`repos/${repository}/releases/${releaseId}`), {
         method: "PATCH",
         body: payload,
-      });
-    },
-    async deleteAsset(repository, assetId) {
-      return request(apiPath(`repos/${repository}/releases/assets/${assetId}`), {
-        method: "DELETE",
       });
     },
     uploadAsset,
@@ -457,6 +462,25 @@ async function remoteAssetHash(api, asset) {
   return hashStream(stream);
 }
 
+async function listAssetsForVerification(api, release, expected) {
+  const expectedNames = expected.files.map((file) => file.name);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const assets = await api.listAssets(expected.repository, release.id);
+    const missing = expectedNames.filter((name) => !assets.some((asset) => asset.name === name));
+    const uploading = expectedNames.filter((name) =>
+      assets.some((asset) => asset.name === name && asset.state !== "uploaded"));
+    if (missing.length === 0 && uploading.length === 0) return assets;
+    if (attempt === 3) return assets;
+
+    console.warn(
+      `Release ${release.id} asset listing is incomplete; missing=${JSON.stringify(missing)}, ` +
+        `notUploaded=${JSON.stringify(uploading)}. Retrying verification (${attempt + 1}/3).`,
+    );
+    await delay(250 * (2 ** attempt));
+  }
+  throw new Error(`Could not verify release assets for release ID ${release.id}.`);
+}
+
 async function verifyRelease(api, release, expected, { mustBePublished }) {
   assert(release, "GitHub release does not exist.");
   assert(release.tag_name === expected.tag, "GitHub release tag does not match the requested tag.");
@@ -470,21 +494,28 @@ async function verifyRelease(api, release, expected, { mustBePublished }) {
   const tagCommit = await api.resolveTagCommit(expected.repository, expected.tag);
   assert(tagCommit === expected.commit, `Remote tag resolves to ${tagCommit}, not expected commit ${expected.commit}.`);
 
-  const assets = await api.listAssets(expected.repository, release.id);
+  const assets = await listAssetsForVerification(api, release, expected);
+  console.info(
+    `Release ${release.id} verification inventory: ${JSON.stringify(
+      assets.map(({ id, name, size, state }) => ({ id, name, size, state })),
+    )}.`,
+  );
   const expectedByName = new Map(expected.files.map((file) => [file.name, file]));
   const actualByName = new Map();
   for (const asset of assets) {
     assert(!actualByName.has(asset.name), `Release contains duplicate asset '${asset.name}'.`);
     actualByName.set(asset.name, asset);
   }
+  const missing = [...expectedByName.keys()].filter((name) => !actualByName.has(name));
+  assert(missing.length === 0, `GitHub release is missing asset '${missing[0]}'.`);
   assert(actualByName.size === expectedByName.size, "GitHub release contains missing or unexpected assets.");
   for (const [name, file] of expectedByName) {
     const remote = actualByName.get(name);
-    assert(remote, `GitHub release is missing asset '${name}'.`);
     assert(remote.state === "uploaded", `GitHub asset '${name}' is not fully uploaded.`);
     assert(remote.size === file.size, `GitHub asset '${name}' size does not match the staged file.`);
     const hash = await remoteAssetHash(api, remote);
     assert(hash.size === file.size && hash.sha256 === file.sha256, `GitHub asset '${name}' content does not match the staged file.`);
+    console.info(`Verified release asset: releaseId=${release.id}, id=${remote.id}, name=${JSON.stringify(name)}, size=${hash.size}, sha256=${hash.sha256}.`);
   }
   return { url: release.html_url, alreadyPublished: !release.draft };
 }
@@ -619,6 +650,16 @@ async function verifyLatestRelease(api, expected, { expectLatest = false } = {})
 async function synchronizeDraftAssets(api, release, expected) {
   const expectedByName = new Map(expected.files.map((file) => [file.name, file]));
   const currentAssets = await api.listAssets(expected.repository, release.id);
+  console.info(
+    `Draft release ${release.id} initial asset inventory: ${JSON.stringify(
+      currentAssets.map(({ id, name, size, state }) => ({ id, name, size, state })),
+    )}.`,
+  );
+  console.info(
+    `Expected staged release assets: ${JSON.stringify(
+      expected.files.map(({ name, size, sha256 }) => ({ name, size, sha256 })),
+    )}.`,
+  );
   const currentByName = new Map();
   for (const asset of currentAssets) {
     const list = currentByName.get(asset.name) ?? [];
@@ -627,36 +668,75 @@ async function synchronizeDraftAssets(api, release, expected) {
   }
 
   for (const asset of currentAssets) {
-    if (!expectedByName.has(asset.name)) {
-      await api.deleteAsset(expected.repository, asset.id);
-    }
+    assert(
+      expectedByName.has(asset.name),
+      `Draft release contains unexpected asset '${asset.name}' (ID ${asset.id}); refusing to delete or replace it.`,
+    );
+  }
+
+  const reusable = new Set();
+  for (const file of expected.files) {
+    const candidates = currentByName.get(file.name) ?? [];
+    assert(
+      candidates.length <= 1,
+      `Draft release contains multiple assets named '${file.name}'; refusing to choose or delete one.`,
+    );
+    const asset = candidates[0];
+    if (!asset) continue;
+
+    assert(
+      asset.state === "uploaded" && asset.size === file.size,
+      `Existing draft asset '${file.name}' (ID ${asset.id}) conflicts with the expected size or upload state.`,
+    );
+    const remote = await remoteAssetHash(api, asset);
+    assert(
+      remote.size === file.size && remote.sha256 === file.sha256,
+      `Existing draft asset '${file.name}' (ID ${asset.id}) has conflicting contents; refusing to overwrite it.`,
+    );
+    reusable.add(file.name);
+    console.info(
+      `Reusing validated draft asset: releaseId=${release.id}, id=${asset.id}, name=${JSON.stringify(file.name)}, ` +
+        `size=${remote.size}, sha256=${remote.sha256}.`,
+    );
   }
 
   for (const file of expected.files) {
-    const candidates = currentByName.get(file.name) ?? [];
-    let keptValid = false;
-    for (const asset of candidates) {
-      let valid = false;
-      if (asset.state === "uploaded" && asset.size === file.size) {
-        const remote = await remoteAssetHash(api, asset);
-        valid = remote.size === file.size && remote.sha256 === file.sha256;
-      }
-      if (valid && !keptValid) {
-        keptValid = true;
-      } else {
-        await api.deleteAsset(expected.repository, asset.id);
-      }
-    }
-    if (!keptValid) {
+    if (reusable.has(file.name)) continue;
+
+    try {
+      const uploaded = await api.uploadAsset(release, file);
+      assert(uploaded?.id !== undefined && uploaded?.id !== null, `GitHub did not return an asset ID for '${file.name}'.`);
+      assert(uploaded.name === file.name, `GitHub returned asset name '${uploaded.name}' instead of '${file.name}'.`);
+      assert(uploaded.size === file.size, `GitHub returned the wrong size for uploaded asset '${file.name}'.`);
+      assert(uploaded.state === "uploaded", `GitHub returned asset '${file.name}' in state '${uploaded.state ?? "(missing)"}'.`);
+      console.info(
+        `Confirmed uploaded release asset: releaseId=${release.id}, id=${uploaded.id}, ` +
+          `name=${JSON.stringify(uploaded.name)}, size=${uploaded.size}, state=${uploaded.state}.`,
+      );
+    } catch (error) {
+      console.warn(`Upload response for '${file.name}' was not confirmed (${error.message}); checking GitHub asset state.`);
+      let latest;
       try {
-        await api.uploadAsset(release, file);
-      } catch (error) {
-        const latest = await api.listAssets(expected.repository, release.id);
-        const uploaded = latest.find((asset) => asset.name === file.name && asset.state === "uploaded");
-        if (!uploaded || uploaded.size !== file.size) throw error;
-        const remote = await remoteAssetHash(api, uploaded);
-        if (remote.sha256 !== file.sha256 || remote.size !== file.size) throw error;
+        latest = await api.listAssets(expected.repository, release.id);
+      } catch (recoveryError) {
+        throw new Error(
+          `Upload of '${file.name}' failed (${error.message}) and its GitHub state could not be checked (${recoveryError.message}).`,
+          { cause: error },
+        );
       }
+
+      const matching = latest.filter((asset) => asset.name === file.name);
+      assert(
+        matching.length <= 1,
+        `GitHub contains multiple assets named '${file.name}' after upload; refusing to choose one.`,
+      );
+      const uploaded = matching[0];
+      if (!uploaded || uploaded.state !== "uploaded" || uploaded.size !== file.size) throw error;
+      const remote = await remoteAssetHash(api, uploaded);
+      if (remote.sha256 !== file.sha256 || remote.size !== file.size) throw error;
+      console.warn(
+        `Recovered upload after verifying GitHub asset contents: releaseId=${release.id}, id=${uploaded.id}, name=${JSON.stringify(file.name)}.`,
+      );
     }
   }
 }
@@ -744,15 +824,13 @@ export async function publishRelease(api, {
     release.prerelease === expected.metadata.isPrerelease,
     "Existing draft prerelease classification conflicts with the requested tag; leaving it unchanged.",
   );
+  await synchronizeDraftAssets(api, release, expected);
   if (release.body !== notes || release.name !== tag) {
     release = await api.updateRelease(repository, release.id, {
       name: tag,
       body: notes,
     });
   }
-
-  await synchronizeDraftAssets(api, release, expected);
-  release = await findReleaseByTag(api, repository, tag);
   await verifyRelease(api, release, expected, { mustBePublished: false });
 
   try {
