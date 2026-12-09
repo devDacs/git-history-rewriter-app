@@ -1,7 +1,7 @@
 {
   "name": "git-history-rewriter",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-rc.1",
   "description": "Local-first Git history rewriting desktop application",
   "main": "dist/src/main/index.js",
   "scripts": {
