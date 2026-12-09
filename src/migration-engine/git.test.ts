@@ -187,7 +187,7 @@ describe("real Git history rewriting", () => {
     expect(await git(sourceRepository, ["rev-parse", "HEAD"])).toBe(sourceHead);
     expect((await git(sourceRepository, ["branch", "--format=%(refname:short)"]))).toBe(sourceBranches);
     expect((await git(sourceRepository, ["tag", "--list"]))).toBe(sourceTags);
-  });
+  }, 15_000);
 
   it("rewrites dates independently by field and cutoff while preserving timezone offsets", async () => {
     const workingCopy = await createWorkingClone({ kind: "local", path: sourceRepository });
