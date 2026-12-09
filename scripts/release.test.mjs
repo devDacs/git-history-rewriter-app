@@ -161,9 +161,19 @@ function createPublishFixture(context, {
 }
 
 class FakeReleaseApi {
-  constructor({ commit, release = null, latest = null, assets = [], setLatestOnPublish = true }) {
+  constructor({
+    commit,
+    release = null,
+    releases = release ? [release] : [],
+    releasePages = null,
+    latest = null,
+    assets = [],
+    setLatestOnPublish = true,
+  }) {
     this.commit = commit;
     this.release = release;
+    this.releases = releases;
+    this.releasePages = releasePages;
     this.latest = latest;
     this.assets = assets;
     this.nextAssetId = 100;
@@ -178,11 +188,12 @@ class FakeReleaseApi {
   async getReleaseByTag() { return this.release && !this.release.draft ? this.release : null; }
   async listReleases() {
     this.releaseListCalls += 1;
-    return this.release ? [this.release] : [];
+    return this.releasePages ? this.releasePages.flat() : this.releases;
   }
   async getLatestRelease() { return this.latest; }
   async createRelease(_repository, data) {
     this.release = { id: 1, html_url: "https://example.test/release", ...data };
+    this.releases = [this.release];
     this.assets = [];
     return this.release;
   }
@@ -356,6 +367,136 @@ test("publishes when draft lookup-by-tag is unavailable and safely no-ops on rer
   assert.equal(api.updates, updateCount);
 });
 
+test("deduplicates the same release ID when it appears on multiple API pages", async (context) => {
+  const fixture = createPublishFixture(context);
+  const draft = {
+    id: 7,
+    html_url: "https://example.test/release",
+    tag_name: fixture.tag,
+    target_commitish: "main",
+    name: fixture.tag,
+    body: fixture.notes,
+    draft: true,
+    prerelease: false,
+  };
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    release: draft,
+    releasePages: [[draft], [draft]],
+  });
+
+  const result = await publishRelease(api, {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  });
+  assert.equal(result.status, "published");
+  assert.equal(api.release.id, draft.id);
+});
+
+test("refuses multiple drafts for the same tag without modifying either", async (context) => {
+  const fixture = createPublishFixture(context);
+  const drafts = [11, 12].map((id) => ({
+    id,
+    tag_name: fixture.tag,
+    target_commitish: "main",
+    name: fixture.tag,
+    body: fixture.notes,
+    draft: true,
+    prerelease: false,
+  }));
+  const api = new FakeReleaseApi({ commit: fixture.commit, releases: drafts });
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /Multiple GitHub releases exist.*ID 11.*ID 12/u,
+  );
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+  assert.equal(api.uploads, 0);
+});
+
+test("refuses a draft and published release sharing the same tag", async (context) => {
+  const fixture = createPublishFixture(context);
+  const draft = {
+    id: 21,
+    tag_name: fixture.tag,
+    target_commitish: "main",
+    name: fixture.tag,
+    body: fixture.notes,
+    draft: true,
+    prerelease: false,
+  };
+  const published = {
+    id: 22,
+    tag_name: fixture.tag,
+    target_commitish: fixture.commit,
+    name: fixture.tag,
+    body: fixture.notes,
+    draft: false,
+    prerelease: false,
+  };
+  const api = new FakeReleaseApi({
+    commit: fixture.commit,
+    release: published,
+    releases: [draft, published],
+  });
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /Multiple GitHub releases exist.*(?:draft.*published|published.*draft)/u,
+  );
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+});
+
+test("refuses same-tag releases with different target commitishes", async (context) => {
+  const fixture = createPublishFixture(context);
+  const records = [
+    { id: 31, target_commitish: fixture.commit },
+    { id: 32, target_commitish: "b".repeat(40) },
+  ].map((details) => ({
+    ...details,
+    tag_name: fixture.tag,
+    name: fixture.tag,
+    body: fixture.notes,
+    draft: true,
+    prerelease: false,
+  }));
+  const api = new FakeReleaseApi({ commit: fixture.commit, releases: records });
+
+  await assert.rejects(
+    publishRelease(api, {
+      repository: "fixture/project",
+      tag: fixture.tag,
+      commit: fixture.commit,
+      directory: fixture.directory,
+      notes: fixture.notes,
+      sourceDirectory: fixture.sourceDirectory,
+    }),
+    /target .*target/u,
+  );
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+});
+
 test("already-published release verification does not require byte-for-byte reproducible rebuilds", async (context) => {
   const fixture = createPublishFixture(context);
   const api = new FakeReleaseApi({ commit: fixture.commit });
@@ -495,7 +636,7 @@ test("published tag, commit, and notes conflicts fail without modifying the rele
   assert.equal(published.body, fixture.notes);
 
   published.tag_name = "v9.9.9";
-  await assert.rejects(publishRelease(api, options), /release tag does not match/u);
+  await assert.rejects(publishRelease(api, options), /wrong tag/u);
   published.tag_name = fixture.tag;
 
   api.commit = "b".repeat(40);
@@ -642,6 +783,41 @@ test("release notes categorize conventional commits without inventing ambiguous 
   const notes = fs.readFileSync(path.join(root, "release-notes.md"), "utf8");
   assert.match(notes, /Initial release/u);
   assert.match(notes, /full changelog/iu);
+});
+
+test("manual tag validation outputs the requested tag commit instead of branch HEAD", (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-manual-tag-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(process.cwd(), "scripts/validate-version.mjs");
+
+  run("git", ["init", "-b", "main"], { cwd: root });
+  run("git", ["config", "user.name", "Release Test"], { cwd: root });
+  run("git", ["config", "user.email", "release@example.com"], { cwd: root });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "fixture", version: "0.2.0" }));
+  writeLockfile(root, "0.2.0");
+  fs.writeFileSync(path.join(root, "README.md"), "tag target");
+  run("git", ["add", "."], { cwd: root });
+  run("git", ["commit", "-m", "prepare release"], { cwd: root });
+  run("git", ["tag", "v0.2.0"], { cwd: root });
+  const tagCommit = run("git", ["rev-parse", "v0.2.0^{commit}"], { cwd: root }).trim();
+
+  fs.writeFileSync(path.join(root, "README.md"), "later main commit");
+  run("git", ["add", "README.md"], { cwd: root });
+  run("git", ["commit", "-m", "advance main after tag"], { cwd: root });
+  const branchHead = run("git", ["rev-parse", "HEAD"], { cwd: root }).trim();
+  assert.notEqual(branchHead, tagCommit);
+
+  const output = run(process.execPath, [script], {
+    cwd: root,
+    env: {
+      ...process.env,
+      RELEASE_TAG: "v0.2.0",
+      GITHUB_OUTPUT: path.join(root, "manual-output.txt"),
+    },
+  });
+  const commitLine = output.split(/\r\n|\n|\r/u).find((line) => line.startsWith("commit="));
+  assert.equal(commitLine, `commit=${tagCommit}`, `Expected the requested tag commit in output: ${output}`);
+  assert.notEqual(commitLine, `commit=${branchHead}`, `Branch HEAD was emitted instead of tag commit: ${output}`);
 });
 
 test("SemVer validation selects stable and prerelease comparison tags", (context) => {

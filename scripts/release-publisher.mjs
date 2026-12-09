@@ -281,12 +281,44 @@ export function createGitHubReleaseApi({
 
 async function findReleaseByTag(api, repository, tag) {
   const published = await api.getReleaseByTag(repository, tag);
-  if (published) return published;
-
   const releases = await api.listReleases(repository);
-  const matches = releases.filter((release) => release.tag_name === tag);
-  assert(matches.length <= 1, `Multiple GitHub releases exist for '${tag}'; refusing an ambiguous recovery.`);
-  return matches[0] ?? null;
+  if (published) {
+    assert(published.tag_name === tag, `GitHub returned a release for the wrong tag while looking up '${tag}'.`);
+  }
+
+  const matches = [
+    ...(published ? [published] : []),
+    ...releases.filter((release) => release.tag_name === tag),
+  ];
+  const releasesById = new Map();
+  for (const release of matches) {
+    assert(release.id !== undefined && release.id !== null, `GitHub returned a release without an ID for '${tag}'.`);
+    const id = String(release.id);
+    const existing = releasesById.get(id);
+    if (existing) {
+      assert(
+        existing.tag_name === release.tag_name &&
+          existing.draft === release.draft &&
+          existing.target_commitish === release.target_commitish,
+        `GitHub returned conflicting records for release ID '${id}'.`,
+      );
+      continue;
+    }
+    releasesById.set(id, release);
+  }
+
+  const uniqueMatches = [...releasesById.values()];
+  const details = uniqueMatches
+    .map((release) => {
+      const assets = (release.assets ?? []).map(({ id, name }) => ({ id, name }));
+      return `ID ${release.id} (${release.draft ? "draft" : "published"}, target '${release.target_commitish ?? "(unspecified)"}', published ${release.published_at ?? "(not published)"}, created ${release.created_at ?? "(unknown)"}, updated ${release.updated_at ?? "(unknown)"}, assets ${JSON.stringify(assets)})`;
+    })
+    .join("; ");
+  assert(
+    uniqueMatches.length <= 1,
+    `Multiple GitHub releases exist for '${tag}': ${details}; refusing an ambiguous recovery.`,
+  );
+  return uniqueMatches[0] ?? null;
 }
 
 export async function validateLocalRelease(directory, {
