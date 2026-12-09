@@ -184,6 +184,19 @@ export function createGitHubReleaseApi({
     }
   }
 
+  async function listReleases(repository) {
+    const all = [];
+    for (let page = 1; ; page += 1) {
+      const current = await request(
+        apiPath(`repos/${repository}/releases?per_page=100&page=${page}`),
+        { retries: 2 },
+      );
+      if (!Array.isArray(current)) throw new Error("GitHub returned an invalid release list.");
+      all.push(...current);
+      if (current.length < 100) return all;
+    }
+  }
+
   async function getLatestRelease(repository) {
     try {
       return await request(apiPath(`repos/${repository}/releases/latest`), { retries: 2 });
@@ -241,6 +254,7 @@ export function createGitHubReleaseApi({
   return {
     resolveTagCommit,
     getReleaseByTag,
+    listReleases,
     getLatestRelease,
     listAssets,
     readAsset,
@@ -263,6 +277,16 @@ export function createGitHubReleaseApi({
     },
     uploadAsset,
   };
+}
+
+async function findReleaseByTag(api, repository, tag) {
+  const published = await api.getReleaseByTag(repository, tag);
+  if (published) return published;
+
+  const releases = await api.listReleases(repository);
+  const matches = releases.filter((release) => release.tag_name === tag);
+  assert(matches.length <= 1, `Multiple GitHub releases exist for '${tag}'; refusing an ambiguous recovery.`);
+  return matches[0] ?? null;
 }
 
 export async function validateLocalRelease(directory, {
@@ -644,7 +668,7 @@ export async function publishRelease(api, {
   const remoteCommit = await api.resolveTagCommit(repository, tag);
   assert(remoteCommit === expected.commit, `Remote tag resolves to ${remoteCommit}, not expected commit ${expected.commit}.`);
 
-  let release = await api.getReleaseByTag(repository, tag);
+  let release = await findReleaseByTag(api, repository, tag);
   if (release && !release.draft) {
     await verifyExistingPublishedRelease(api, release, expected);
     await verifyLatestRelease(api, expected);
@@ -672,7 +696,7 @@ export async function publishRelease(api, {
         make_latest: "false",
       });
     } catch (error) {
-      release = await api.getReleaseByTag(repository, tag);
+      release = await findReleaseByTag(api, repository, tag);
       if (!release) throw error;
     }
   }
@@ -696,7 +720,7 @@ export async function publishRelease(api, {
   }
 
   await synchronizeDraftAssets(api, release, expected);
-  release = await api.getReleaseByTag(repository, tag);
+  release = await findReleaseByTag(api, repository, tag);
   await verifyRelease(api, release, expected, { mustBePublished: false });
 
   try {
@@ -706,7 +730,7 @@ export async function publishRelease(api, {
       make_latest: expected.metadata.isPrerelease ? "false" : "true",
     });
   } catch (error) {
-    release = await api.getReleaseByTag(repository, tag);
+    release = await findReleaseByTag(api, repository, tag);
     if (!release || release.draft) throw error;
   }
 

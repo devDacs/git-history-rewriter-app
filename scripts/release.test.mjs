@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { publishRelease } from "./release-publisher.mjs";
+import { createGitHubReleaseApi, publishRelease } from "./release-publisher.mjs";
 
 function run(command, args, options = {}) {
   return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
@@ -170,11 +170,16 @@ class FakeReleaseApi {
     this.updates = 0;
     this.deletes = 0;
     this.uploads = 0;
+    this.releaseListCalls = 0;
     this.setLatestOnPublish = setLatestOnPublish;
   }
 
   async resolveTagCommit() { return this.commit; }
-  async getReleaseByTag() { return this.release; }
+  async getReleaseByTag() { return this.release && !this.release.draft ? this.release : null; }
+  async listReleases() {
+    this.releaseListCalls += 1;
+    return this.release ? [this.release] : [];
+  }
   async getLatestRelease() { return this.latest; }
   async createRelease(_repository, data) {
     this.release = { id: 1, html_url: "https://example.test/release", ...data };
@@ -205,6 +210,29 @@ class FakeReleaseApi {
     });
   }
 }
+
+test("release listing includes drafts and paginates", async () => {
+  const firstPage = Array.from({ length: 100 }, (_, id) => ({ id, draft: false }));
+  const requests = [];
+  const api = createGitHubReleaseApi({
+    token: "test-token",
+    apiUrl: "https://api.example.test",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      const releases = requests.length === 1 ? firstPage : [{ id: 101, draft: true }];
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(releases),
+      };
+    },
+  });
+
+  const releases = await api.listReleases("fixture/project");
+  assert.equal(releases.length, 101);
+  assert.deepEqual(requests.map((url) => new URL(url).searchParams.get("page")), ["1", "2"]);
+  assert.ok(releases.some((release) => release.draft));
+});
 
 test("checksum script hashes exactly the two public executable formats", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghr-checksum-"));
@@ -297,7 +325,7 @@ test("metadata fails clearly when a lockfile version conflicts with the declared
   assert.match(result.stderr, /electron lockfile version '39\.8\.10' does not satisfy package\.json declaration '\^40\.0\.0'/u);
 });
 
-test("publishes validated assets and safely no-ops when the same release is already published", async (context) => {
+test("publishes when draft lookup-by-tag is unavailable and safely no-ops on rerun", async (context) => {
   const fixture = createPublishFixture(context);
   const api = new FakeReleaseApi({ commit: fixture.commit });
   const first = await publishRelease(api, {
@@ -313,6 +341,7 @@ test("publishes validated assets and safely no-ops when the same release is alre
   assert.equal(api.release.prerelease, false);
   assert.equal(api.assets.length, 4);
   assert.equal(api.latest.tag_name, fixture.tag);
+  assert.ok(api.releaseListCalls >= 2, "draft discovery should use the release list before and after asset synchronization");
   const updateCount = api.updates;
 
   const repeat = await publishRelease(api, {
@@ -410,6 +439,7 @@ test("repairs only invalid/missing draft assets while preserving valid assets", 
   assert.equal(api.assets.length, 4);
   assert.equal(api.uploads, 3);
   assert.equal(api.deletes, 2);
+  assert.ok(api.releaseListCalls > 0, "existing drafts should be recovered from the release list");
 });
 
 test("published asset mismatch fails without modifying the published release", async (context) => {
@@ -440,6 +470,38 @@ test("published asset mismatch fails without modifying the published release", a
   );
   assert.equal(api.release, published);
   assert.equal(api.updates, 1);
+  assert.equal(api.deletes, 0);
+});
+
+test("published tag, commit, and notes conflicts fail without modifying the release", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const options = {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  };
+  await publishRelease(api, options);
+  const published = api.release;
+  const updateCount = api.updates;
+
+  await assert.rejects(
+    publishRelease(api, { ...options, notes: "conflicting notes\n" }),
+    /release notes do not match/u,
+  );
+  assert.equal(published.body, fixture.notes);
+
+  published.tag_name = "v9.9.9";
+  await assert.rejects(publishRelease(api, options), /release tag does not match/u);
+  published.tag_name = fixture.tag;
+
+  api.commit = "b".repeat(40);
+  await assert.rejects(publishRelease(api, options), /Remote tag resolves to/u);
+  assert.equal(api.release, published);
+  assert.equal(api.updates, updateCount);
   assert.equal(api.deletes, 0);
 });
 

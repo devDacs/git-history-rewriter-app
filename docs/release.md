@@ -77,7 +77,7 @@ Use the matching filename and compare the SHA-256 value with `SHA256SUMS.txt`. T
 
 ## Recovery and failure handling
 
-Rerun the same tag from GitHub Actions or dispatch it manually. A matching draft is reused only after checking its classification. The workflow preserves valid matching assets, removes stale or mismatched draft assets, uploads the verified set, validates the completed draft, and then publishes it. A draft with a conflicting stable/prerelease classification is left unchanged and fails for manual investigation.
+Rerun the same tag from GitHub Actions or dispatch it manually. GitHub's release-by-tag endpoint returns published releases only, so the publisher discovers recoverable drafts through the release list using the publishing job's `contents: write` token. A matching draft is reused only after checking its classification. The workflow preserves valid matching assets, removes stale or mismatched draft assets, uploads the verified set, validates the completed draft, and then publishes it. A draft with a conflicting stable/prerelease classification is left unchanged and fails for manual investigation.
 
 Published releases are never deleted or modified. A published release with incorrect notes, assets, metadata, or tag commit fails verification without being repaired. Stable releases cannot move the latest pointer backward; prereleases are never marked as latest.
 
