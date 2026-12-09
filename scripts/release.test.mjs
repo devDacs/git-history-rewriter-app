@@ -684,6 +684,8 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
   const portableName = fixture.binaries[1][0];
   const portablePath = path.join(fixture.directory, portableName);
   const expectedSize = fs.statSync(portablePath).size;
+  const installerName = fixture.binaries[0][0];
+  const installerBytes = fs.readFileSync(path.join(fixture.directory, installerName));
   const cases = [
     {
       asset: {
@@ -691,23 +693,30 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
         name: portableName,
         size: expectedSize,
         state: "uploaded",
-        bytes: Buffer.from("conflicting portable bytes"),
+        bytes: Buffer.alloc(expectedSize, 0x78),
       },
       error: /conflicting contents/u,
     },
     {
       asset: {
         id: 42,
-        name: "obsolete.zip",
-        size: 3,
+        name: "Git.History.Rewriter-Portable-0.1.1-rc.1.exe",
+        size: Buffer.byteLength("legacy portable"),
         state: "uploaded",
-        bytes: Buffer.from("old"),
+        bytes: Buffer.from("legacy portable"),
       },
-      error: /unexpected asset 'obsolete\.zip'/u,
+      extraAssets: [{
+        id: 43,
+        name: installerName,
+        size: installerBytes.length,
+        state: "uploaded",
+        bytes: installerBytes,
+      }],
+      error: /unexpected asset 'Git\.History\.Rewriter-Portable-0\.1\.1-rc\.1\.exe'/u,
     },
   ];
 
-  for (const { asset, error } of cases) {
+  for (const { asset, extraAssets = [], error } of cases) {
     const api = new FakeReleaseApi({
       commit: fixture.commit,
       release: {
@@ -720,7 +729,7 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
         draft: true,
         prerelease: false,
       },
-      assets: [asset],
+      assets: [asset, ...extraAssets],
     });
     await assert.rejects(
       publishRelease(api, {
@@ -736,8 +745,44 @@ test("conflicting or unexpected draft assets fail without deletion or note updat
     assert.equal(api.updates, 0);
     assert.equal(api.deletes, 0);
     assert.equal(api.uploads, 0);
-    assert.equal(api.assets[0], asset);
+    assert.deepEqual(api.assets, [asset, ...extraAssets]);
   }
+});
+
+test("safely resumes publication after an interrupted draft upload", async (context) => {
+  const fixture = createPublishFixture(context);
+  const api = new FakeReleaseApi({ commit: fixture.commit });
+  const uploadAsset = api.uploadAsset.bind(api);
+  let interrupted = false;
+  let uploadAttempts = 0;
+  api.uploadAsset = async (release, file) => {
+    uploadAttempts += 1;
+    if (!interrupted && uploadAttempts === 2) {
+      interrupted = true;
+      throw new Error("simulated interruption after the first asset upload");
+    }
+    return uploadAsset(release, file);
+  };
+  const options = {
+    repository: "fixture/project",
+    tag: fixture.tag,
+    commit: fixture.commit,
+    directory: fixture.directory,
+    notes: fixture.notes,
+    sourceDirectory: fixture.sourceDirectory,
+  };
+
+  await assert.rejects(publishRelease(api, options), /simulated interruption/u);
+  assert.equal(api.release.draft, true);
+  assert.equal(api.assets.length, 1);
+  assert.equal(api.updates, 0);
+  assert.equal(api.deletes, 0);
+
+  const result = await publishRelease(api, options);
+  assert.equal(result.status, "published");
+  assert.equal(api.assets.length, 4);
+  assert.equal(api.deletes, 0);
+  assert.equal(api.release.draft, false);
 });
 
 test("verification retries short-lived asset-list visibility and still requires every asset", async (context) => {
